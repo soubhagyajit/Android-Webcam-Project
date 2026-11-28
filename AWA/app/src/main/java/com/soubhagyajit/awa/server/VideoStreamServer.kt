@@ -14,13 +14,26 @@ import io.ktor.server.request.receive
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 object VideoStreamServer {
+
+    private const val ACTIVITY_LEASE_MS = 15_000L
+    private const val ACTIVITY_SWEEP_MS = 2_000L
+
+    @Serializable
+    data class ActivityResponse(val active: Boolean, val lease_ms: Long)
 
     @Serializable
     data class FeaturesResponse(
@@ -60,7 +73,7 @@ object VideoStreamServer {
         val flash: Boolean? = null,
         val resolution_str: String? = null,
         val switchCamera: Boolean? = null,
-        val camera: String,
+        val camera: String? = null,
         val stream_quality: Int? = null,
     )
 
@@ -76,10 +89,18 @@ object VideoStreamServer {
 
     var onUserConnected: (() -> Unit)? = null
     var onUserDisconnected: (() -> Unit)? = null
+    var onClientActivityChanged: ((Boolean) -> Unit)? = null
     var onServerStateChanged: ((Boolean) -> Unit)? = null
+
+    private val activeClients = ConcurrentHashMap<String, Long>()
+    private var activityScope: CoroutineScope? = null
+    private var activitySweepJob: Job? = null
 
     val isRunning: Boolean
         get() = server != null
+
+    val hasActiveActivityClients: Boolean
+        get() = activeClients.isNotEmpty()
 
     fun toggleServer(port: Int = 8080) {
         if (isRunning) {
@@ -92,6 +113,15 @@ object VideoStreamServer {
 
     fun start(port: Int = 8080) {
         if (server != null) return
+
+        activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scope ->
+            activitySweepJob = scope.launch {
+                while (isActive) {
+                    delay(ACTIVITY_SWEEP_MS)
+                    expireInactiveClients()
+                }
+            }
+        }
 
         server = embeddedServer(CIO, port = port) {
             install(ContentNegotiation) {
@@ -106,9 +136,37 @@ object VideoStreamServer {
                 anyHost()
                 allowMethod(HttpMethod.Get)
                 allowMethod(HttpMethod.Post)
+                allowMethod(HttpMethod.Delete)
                 allowHeader(HttpHeaders.ContentType)
             }
             routing {
+                get("/activity") {
+                    val clientId = call.request.queryParameters["client_id"]
+                        ?.takeIf { it.isNotBlank() && it.length <= 128 }
+                    if (clientId == null) {
+                        call.respond(HttpStatusCode.BadRequest, mapOf("error" to "client_id is required"))
+                        return@get
+                    }
+                    activeClients[clientId] = System.currentTimeMillis()
+                    // A heartbeat is also a reconciliation signal. RTSP may
+                    // stop its camera after its last viewer leaves while this
+                    // activity lease remains active; notify the view model so
+                    // it can restart a missing camera for the waiting client.
+                    onClientActivityChanged?.invoke(true)
+                    call.respond(ActivityResponse(active = true, lease_ms = ACTIVITY_LEASE_MS))
+                }
+
+                delete("/activity") {
+                    val clientId = call.request.queryParameters["client_id"]
+                    if (clientId.isNullOrBlank()) {
+                        call.respond(HttpStatusCode.BadRequest, mapOf("error" to "client_id is required"))
+                        return@delete
+                    }
+                    activeClients.remove(clientId)
+                    if (activeClients.isEmpty()) onClientActivityChanged?.invoke(false)
+                    call.respond(HttpStatusCode.OK, ActivityResponse(active = activeClients.isNotEmpty(), lease_ms = ACTIVITY_LEASE_MS))
+                }
+
                 get("/video") {
                     onUserConnected?.invoke()
                     try {
@@ -175,7 +233,7 @@ object VideoStreamServer {
                     val params = call.request.queryParameters
                     Log.d("AWA", "$params")
                     val update = SettingsUpdateRequest(
-                        camera = params["camera"] ?: "back",
+                        camera = params["camera"],
                         resolution_str = params["resolution_str"],
                         zoom = params["zoom"]?.toFloatOrNull(),
                         flash = params["flash"]?.toBooleanStrictOrNull(),
@@ -184,7 +242,7 @@ object VideoStreamServer {
                         focus_mode = params["focus_mode"]?.toIntOrNull(),
                         focus_distance = params["focus_distance"]?.toFloatOrNull(),
                         switchCamera = if (params.contains("switch_camera")) true else null,
-                        stream_quality = 80,
+                        stream_quality = params["stream_quality"]?.toIntOrNull(),
                     )
 
                     val error = onSettingsUpdated?.invoke(update)
@@ -254,5 +312,19 @@ object VideoStreamServer {
     fun stop() {
         server?.stop(1000, 2000)
         server = null
+        activitySweepJob?.cancel()
+        activitySweepJob = null
+        activityScope?.cancel()
+        activityScope = null
+        activeClients.clear()
+        onClientActivityChanged?.invoke(false)
+    }
+
+    private fun expireInactiveClients() {
+        val cutoff = System.currentTimeMillis() - ACTIVITY_LEASE_MS
+        activeClients.entries.forEach { entry ->
+            if (entry.value < cutoff) activeClients.remove(entry.key, entry.value)
+        }
+        if (activeClients.isEmpty()) onClientActivityChanged?.invoke(false)
     }
 }

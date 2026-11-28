@@ -43,16 +43,25 @@ import androidx.lifecycle.viewModelScope
 import com.pedro.common.ConnectChecker
 import com.pedro.library.view.OpenGlView
 import com.pedro.rtspserver.RtspServerCamera2
+import com.pedro.rtspserver.server.ClientListener
+import com.pedro.rtspserver.server.ServerClient
 import com.soubhagyajit.awa.server.AwaDiscovery
 import com.soubhagyajit.awa.server.VideoStreamServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+
+private const val RTSP_CAMERA_RESTART_DELAY_MS = 1_000L
+private const val RTSP_NO_VIEWER_TIMEOUT_MS = 8_000L
+private const val RTSP_LAST_VIEWER_GRACE_MS = 2_000L
 
 class CameraViewModel : ViewModel() {
 
@@ -127,6 +136,13 @@ class CameraViewModel : ViewModel() {
 
     private var mjpegCamera: androidx.camera.core.Camera? = null
     private var rtspCamera: RtspServerCamera2? = null
+    private var rtspStartRunnable: Runnable? = null
+    private var rtspIdleStopRunnable: Runnable? = null
+    private var rtspStoppedAtMs = 0L
+    private var rtspWakeServerSocket: ServerSocket? = null
+    private var rtspWakeThread: Thread? = null
+    private var rtspWakeRetryRunnable: Runnable? = null
+    private var rtspWakeRequested = false
     private var appContext: Context? = null
     private var lifecycleOwner: LifecycleOwner? = null
     private var previewView: PreviewView? = null
@@ -139,11 +155,15 @@ class CameraViewModel : ViewModel() {
 
     private val _showLocalPreview = mutableStateOf(false)
     val showLocalPreview: State<Boolean> = _showLocalPreview
+    private var localPreviewPinned = false
     private var hidePreviewRunnable: Runnable? = null
     private val previewPeekDurationMs = 50000L
 
     private val _streamMode = mutableStateOf(StreamMode.MJPEG)
     val streamMode: State<StreamMode> = _streamMode
+
+    private val _wirelessDiscoveryEnabled = mutableStateOf(true)
+    val wirelessDiscoveryEnabled: State<Boolean> = _wirelessDiscoveryEnabled
 
     // Galaxy J6 (SM-J600*) delivers 1080p squeezed from the 4:3 sensor, so start with 16:9 / 4:3.
     // Adjustable at runtime from the settings panel.
@@ -153,11 +173,12 @@ class CameraViewModel : ViewModel() {
     private val _settings = mutableStateOf(CameraSettings(stretchFix = defaultStretchFix()))
     val settings: State<CameraSettings> = _settings
 
-    private val viewerCount = AtomicInteger(0)
     private val jpegViewerCount = AtomicInteger(0)
+    @Volatile private var hasActiveClient = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var cameraProvider: ProcessCameraProvider? = null
     private var cameraExecutor: ExecutorService? = null
+    private var mjpegBindGeneration = 0
 
     private var openGlView: OpenGlView? = null
     private val rtspPort = 8554
@@ -262,20 +283,44 @@ class CameraViewModel : ViewModel() {
         // 1. Viewer Connection Callbacks
         VideoStreamServer.onUserConnected = {
             jpegViewerCount.incrementAndGet()
-            if (viewerCount.incrementAndGet() == 1 && _isServerRunning.value && _streamMode.value == StreamMode.MJPEG) {
-                viewModelScope.launch(Dispatchers.Main) {
-                    _isPreviewActive.value = true
-                    bindCamera()
-                }
-            }
         }
 
         VideoStreamServer.onUserDisconnected = {
             jpegViewerCount.updateAndGet { (it - 1).coerceAtLeast(0) }
-            if (viewerCount.updateAndGet { (it - 1).coerceAtLeast(0) } == 0) {
-                viewModelScope.launch(Dispatchers.Main) {
-                    _isPreviewActive.value = false
-                    unbindCamera()
+        }
+
+        VideoStreamServer.onClientActivityChanged = { active ->
+            mainHandler.post {
+                // Activity events can be queued while Camera2 is stopping. Read
+                // the current lease map when handling the event so an old
+                // inactive notification cannot tear down a newly reacquired feed.
+                val shouldBeActive = VideoStreamServer.hasActiveActivityClients
+                if (active != shouldBeActive) {
+                    Log.d("AWA", "Activity callback stale (event=$active current=$shouldBeActive)")
+                }
+                if (shouldBeActive) {
+                    val wasActive = hasActiveClient
+                    hasActiveClient = true
+                    if (!_isServerRunning.value) return@post
+                    if (_streamMode.value == StreamMode.H264_RTSP) {
+                        startRtspWakeListener()
+                        if (localPreviewPinned && rtspCamera == null) scheduleRtspCameraStart()
+                    } else if (!wasActive || mjpegCamera == null) {
+                        startActiveStream()
+                    }
+                } else {
+                    if (!hasActiveClient) return@post
+                    hasActiveClient = false
+                    if (!_isServerRunning.value) return@post
+                    if (_streamMode.value == StreamMode.H264_RTSP) {
+                        val viewerCount = rtspCamera?.getStreamClient()?.getNumClients() ?: 0
+                        if (viewerCount == 0 && !localPreviewPinned) {
+                            stopRtspCamera()
+                            startRtspWakeListener()
+                        }
+                    } else {
+                        stopActiveStream()
+                    }
                 }
             }
         }
@@ -304,10 +349,17 @@ class CameraViewModel : ViewModel() {
         // 3. Settings Provider
         VideoStreamServer.settingsProvider = {
             val s = _settings.value
+            val streamSize = if (_streamMode.value == StreamMode.H264_RTSP) {
+                val width = rtspCamera?.streamWidth ?: 0
+                val height = rtspCamera?.streamHeight ?: 0
+                if (width > 0 && height > 0) Size(width, height) else s.resolution.size
+            } else {
+                s.activeSize ?: s.resolution.size
+            }
             VideoStreamServer.SettingsResponse(
                 camera = if (s.lensFacing == CameraSelector.LENS_FACING_BACK) "back" else "front",
-                // Report the size of the frames really being delivered, so the PC client sizes its camera correctly
-                resolution_str = (s.activeSize ?: s.resolution.size).let { "${it.width}x${it.height}" },
+                // Use the active CameraX analysis size for MJPEG and the RootEncoder size for RTSP.
+                resolution_str = "${streamSize.width}x${streamSize.height}",
                 zoom = s.zoom,
                 flash = s.isFlashEnabled,
                 exposure_index = s.exposureIndex,
@@ -368,14 +420,14 @@ class CameraViewModel : ViewModel() {
                     update.zoom?.let { setZoom(it) }
 
                     requestedRes?.let { setResolution(it) }
-                    update.camera.let { state ->
+                    update.camera?.let { state ->
                         val requestedFacing = if (state == "back") CameraSelector.LENS_FACING_BACK else CameraSelector.LENS_FACING_FRONT
                         if (_settings.value.lensFacing != requestedFacing) {
                             setCameraFacing(back = state == "back")
                         }
                     }
-                    update.stream_quality?.let{value ->
-                        _settings.value = _settings.value.copy(jpegQuality = value)
+                    update.stream_quality?.let { value ->
+                        _settings.value = _settings.value.copy(jpegQuality = value.coerceIn(10, 100))
                     }
                 }
                 null
@@ -383,44 +435,67 @@ class CameraViewModel : ViewModel() {
         }
 
         VideoStreamServer.start(8080)
-        AwaDiscovery.register(context.applicationContext, 8080, _streamMode.value.name)
+        val preferences = context.applicationContext.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+        _wirelessDiscoveryEnabled.value = preferences.getBoolean("wireless_discovery_enabled", true)
+        if (_wirelessDiscoveryEnabled.value) {
+            AwaDiscovery.register(context.applicationContext, 8080, _streamMode.value.name)
+        }
+    }
+
+    fun setWirelessDiscoveryEnabled(enabled: Boolean) {
+        _wirelessDiscoveryEnabled.value = enabled
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("wireless_discovery_enabled", enabled)?.apply()
+        if (enabled) {
+            appContext?.let { AwaDiscovery.register(it, 8080, _streamMode.value.name) }
+        } else {
+            AwaDiscovery.unregister()
+        }
     }
 
     // --- Unified start/stop ---
     fun toggleServer() {
         if (_isServerRunning.value) {
-            stopActiveStream()
             _isServerRunning.value = false
+            stopActiveStream()
         } else {
-            startActiveStream()
             _isServerRunning.value = true
+            if (_streamMode.value == StreamMode.H264_RTSP) {
+                startRtspWakeListener()
+            } else if (hasActiveClient) {
+                startActiveStream()
+            }
         }
     }
 
     fun setStreamMode(mode: StreamMode) {
         if (_streamMode.value == mode) return
         val wasRunning = _isServerRunning.value
-        val switchingFromMjpeg = _streamMode.value == StreamMode.MJPEG
 
         if (wasRunning) stopActiveStream()
         _streamMode.value = mode
         refreshResolutions()
+        if (_wirelessDiscoveryEnabled.value) {
+            AwaDiscovery.unregister()
+            appContext?.let { AwaDiscovery.register(it, 8080, mode.name) }
+        }
 
         if (!wasRunning) return
-
-        if (switchingFromMjpeg && mode == StreamMode.H264_RTSP) {
-            // Camera2 device release from CameraX is async — give it
-            // a moment before Camera2 (RootEncoder) tries to open it.
-            mainHandler.postDelayed({ startActiveStream() }, 300L)
-        } else {
+        if (mode == StreamMode.H264_RTSP) {
+            startRtspWakeListener()
+            if (localPreviewPinned) scheduleRtspCameraStart()
+        } else if (hasActiveClient) {
             startActiveStream()
         }
     }
 
     private fun startActiveStream() {
         when (_streamMode.value) {
-            StreamMode.MJPEG -> { }
-            StreamMode.H264_RTSP -> startRtspCamera()
+            StreamMode.MJPEG -> {
+                _isPreviewActive.value = true
+                if (lifecycleOwner != null && previewView != null && mjpegCamera == null) bindCamera()
+            }
+            StreamMode.H264_RTSP -> startRtspWakeListener()
         }
     }
 
@@ -430,18 +505,23 @@ class CameraViewModel : ViewModel() {
                 unbindCamera()
                 _isPreviewActive.value = false
             }
-            StreamMode.H264_RTSP -> stopRtspCamera()
+            StreamMode.H264_RTSP -> {
+                stopRtspWakeListener()
+                stopRtspCamera()
+            }
         }
-        hideLocalPreview()
+        hideLocalPreview(restoreRtspWakeListener = false)
     }
 
     // --- Touch-driven local preview ---
 
     fun notifyScreenTapped() {
         if (!_isServerRunning.value) return
+        localPreviewPinned = true
         _showLocalPreview.value = true
-        if (_streamMode.value == StreamMode.MJPEG) {
-            startPreviewHideTimer()
+        startPreviewHideTimer()
+        if (_streamMode.value == StreamMode.H264_RTSP) {
+            if (rtspCamera == null) scheduleRtspCameraStart()
         }
     }
 
@@ -452,10 +532,17 @@ class CameraViewModel : ViewModel() {
         mainHandler.postDelayed(runnable, previewPeekDurationMs)
     }
 
-    private fun hideLocalPreview() {
+    private fun hideLocalPreview(restoreRtspWakeListener: Boolean = true) {
         hidePreviewRunnable?.let { mainHandler.removeCallbacks(it) }
         hidePreviewRunnable = null
+        localPreviewPinned = false
         _showLocalPreview.value = false
+        if (_streamMode.value == StreamMode.H264_RTSP &&
+            (rtspCamera?.getStreamClient()?.getNumClients() ?: 0) == 0
+        ) {
+            stopRtspCamera()
+            if (restoreRtspWakeListener && _isServerRunning.value) startRtspWakeListener()
+        }
     }
 
     private fun buildConnectChecker() = object : ConnectChecker {
@@ -463,16 +550,14 @@ class CameraViewModel : ViewModel() {
             Log.d("AWA", "RTSP: connection started, url=$url")
         }
         override fun onConnectionSuccess() {
-            Log.d("AWA", "RTSP: client connected")
-            mainHandler.post { _isPreviewActive.value = true }
+            Log.d("AWA", "RTSP: stream checker reported success")
         }
         override fun onConnectionFailed(reason: String) {
             Log.e("AWA", "RTSP: connection failed - $reason")
         }
         override fun onNewBitrate(bitrate: Long) { }
         override fun onDisconnect() {
-            Log.d("AWA", "RTSP: client disconnected")
-            mainHandler.post { _isPreviewActive.value = false }
+            Log.d("AWA", "RTSP: stream checker reported disconnect")
         }
         override fun onAuthError() {
             Log.e("AWA", "RTSP: auth error")
@@ -486,7 +571,10 @@ class CameraViewModel : ViewModel() {
         appContext = context.applicationContext
         lifecycleOwner = owner
         previewView = preview
-        if (_streamMode.value == StreamMode.MJPEG) bindCamera()
+        if (_streamMode.value == StreamMode.MJPEG && _isServerRunning.value && hasActiveClient) {
+            _isPreviewActive.value = true
+            bindCamera()
+        }
     }
 
     fun attachRtspPreviewSurface(view: OpenGlView) {
@@ -495,8 +583,6 @@ class CameraViewModel : ViewModel() {
         try {
             rtspCamera?.replaceView(view)
             rtspCamera?.startPreview()
-            _showLocalPreview.value = true
-            startPreviewHideTimer()
         } catch (e: Exception) {
             Log.e("AWA", "RTSP replaceView(view) failed", e)
         }
@@ -519,11 +605,46 @@ class CameraViewModel : ViewModel() {
     }
 
     private fun startRtspCamera() {
+        rtspStartRunnable = null
+        if (!_isServerRunning.value || (!rtspWakeRequested && !localPreviewPinned) ||
+            _streamMode.value != StreamMode.H264_RTSP
+        ) return
+        if (rtspCamera != null) return
+        stopRtspWakeListener(clearRequested = false)
         val ctx = appContext ?: return
         val s = _settings.value
 
         val camera = RtspServerCamera2(ctx, buildConnectChecker(), rtspPort)
         rtspCamera = camera
+        val activeRtspClients = mutableSetOf<ServerClient>()
+        camera.getStreamClient().setClientListener(object : ClientListener {
+            override fun onClientConnected(client: ServerClient) {
+                mainHandler.post {
+                    if (rtspCamera !== camera) return@post
+                    activeRtspClients.add(client)
+                    cancelRtspIdleStop()
+                    rtspWakeRequested = false
+                    Log.d("AWA", "RTSP: viewer connected; count=${activeRtspClients.size}")
+                    _isPreviewActive.value = true
+                    if (!localPreviewPinned) _showLocalPreview.value = true
+                }
+            }
+
+            override fun onClientDisconnected(client: ServerClient) {
+                mainHandler.post {
+                    if (!activeRtspClients.remove(client) || rtspCamera !== camera) return@post
+                    val noViewersRemain = activeRtspClients.isEmpty()
+                    Log.d("AWA", "RTSP: viewer disconnected; count=${activeRtspClients.size}")
+                    _isPreviewActive.value = !noViewersRemain
+                    if (noViewersRemain && !localPreviewPinned) {
+                        _showLocalPreview.value = false
+                        scheduleRtspIdleStop(camera, activeRtspClients, RTSP_LAST_VIEWER_GRACE_MS)
+                    }
+                }
+            }
+
+            override fun onClientNewBitrate(bitrate: Long, client: ServerClient) = Unit
+        })
 
         val videoOk = try {
             camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, 30, rtspBitrate, 0)
@@ -550,8 +671,6 @@ class CameraViewModel : ViewModel() {
                     .onFailure { Log.e("AWA", "RTSP zoom reapply failed", it) }
             }
 
-            camera.startStream()
-            Log.d("AWA", "RTSP server started on port $rtspPort")
             openGlView?.let { view ->
                 try {
                     camera.replaceView(view)
@@ -560,15 +679,153 @@ class CameraViewModel : ViewModel() {
                     Log.e("AWA", "RTSP replaceView during start failed", e)
                 }
             }
+            try {
+                camera.startStream()
+                rtspWakeRequested = false
+                Log.d("AWA", "RTSP server started on port $rtspPort")
+                if (!localPreviewPinned) {
+                    scheduleRtspIdleStop(camera, activeRtspClients, RTSP_NO_VIEWER_TIMEOUT_MS)
+                }
+            } catch (e: Exception) {
+                Log.e("AWA", "RTSP stream start failed", e)
+                if (rtspCamera === camera) rtspCamera = null
+                runCatching { camera.stopStream() }
+                runCatching { camera.stopCamera() }
+                rtspStoppedAtMs = System.currentTimeMillis()
+                rtspWakeRequested = false
+                startRtspWakeListener()
+            }
         } else {
             Log.e("AWA", "RTSP: prepareVideo failed, not starting stream")
             rtspCamera = null
+            runCatching { camera.stopStream() }
+            runCatching { camera.stopCamera() }
+            rtspStoppedAtMs = System.currentTimeMillis()
+            rtspWakeRequested = false
+            startRtspWakeListener()
         }
     }
 
+    private fun startRtspWakeListener() {
+        if (!_isServerRunning.value || _streamMode.value != StreamMode.H264_RTSP ||
+            rtspCamera != null || rtspWakeRequested || rtspWakeServerSocket != null
+        ) return
+
+        val socket = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(rtspPort))
+            }
+        } catch (e: Exception) {
+            Log.w("AWA", "RTSP wake listener bind failed; retrying", e)
+            if (rtspWakeRetryRunnable == null) {
+                val retry = Runnable {
+                    rtspWakeRetryRunnable = null
+                    startRtspWakeListener()
+                }
+                rtspWakeRetryRunnable = retry
+                mainHandler.postDelayed(retry, RTSP_CAMERA_RESTART_DELAY_MS)
+            }
+            return
+        }
+
+        rtspWakeServerSocket = socket
+        val thread = Thread({
+            try {
+                socket.accept().use { /* AWC retries after this wake-up connection. */ }
+                mainHandler.post {
+                    if (rtspWakeServerSocket !== socket) return@post
+                    stopRtspWakeListener(clearRequested = false)
+                    if (_isServerRunning.value && _streamMode.value == StreamMode.H264_RTSP) {
+                        rtspWakeRequested = true
+                        Log.d("AWA", "RTSP client detected; starting camera")
+                        scheduleRtspCameraStart()
+                    }
+                }
+            } catch (e: SocketException) {
+                if (!socket.isClosed) Log.e("AWA", "RTSP wake listener failed", e)
+            } catch (e: Exception) {
+                Log.e("AWA", "RTSP wake listener failed", e)
+                mainHandler.post {
+                    if (rtspWakeServerSocket === socket) {
+                        stopRtspWakeListener()
+                        startRtspWakeListener()
+                    }
+                }
+            }
+        }, "AWA-RTSP-Wake").apply {
+            isDaemon = true
+            start()
+        }
+        rtspWakeThread = thread
+    }
+
+    private fun stopRtspWakeListener(clearRequested: Boolean = true) {
+        rtspWakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        rtspWakeRetryRunnable = null
+        val socket = rtspWakeServerSocket
+        rtspWakeServerSocket = null
+        rtspWakeThread = null
+        runCatching { socket?.close() }
+        if (clearRequested) rtspWakeRequested = false
+    }
+
+    private fun cancelRtspIdleStop() {
+        rtspIdleStopRunnable?.let { mainHandler.removeCallbacks(it) }
+        rtspIdleStopRunnable = null
+    }
+
+    private fun scheduleRtspIdleStop(
+        camera: RtspServerCamera2,
+        clients: Set<ServerClient>,
+        delayMs: Long
+    ) {
+        cancelRtspIdleStop()
+        val idleStop = Runnable {
+            rtspIdleStopRunnable = null
+            if (rtspCamera !== camera || clients.isNotEmpty() || localPreviewPinned ||
+                !_isServerRunning.value || _streamMode.value != StreamMode.H264_RTSP
+            ) return@Runnable
+
+            Log.d("AWA", "No RTSP viewers; releasing camera and waiting for the next connection")
+            stopRtspCamera()
+            startRtspWakeListener()
+        }
+        rtspIdleStopRunnable = idleStop
+        mainHandler.postDelayed(idleStop, delayMs)
+    }
+
+    private fun scheduleRtspCameraStart() {
+        if (!_isServerRunning.value || (!rtspWakeRequested && !localPreviewPinned) ||
+            _streamMode.value != StreamMode.H264_RTSP
+        ) return
+        if (rtspCamera != null) return
+        rtspStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        val start = Runnable {
+            rtspStartRunnable = null
+            if (_isServerRunning.value && (rtspWakeRequested || localPreviewPinned) &&
+                _streamMode.value == StreamMode.H264_RTSP && rtspCamera == null
+            ) {
+                startRtspCamera()
+            }
+        }
+        rtspStartRunnable = start
+        val elapsedSinceStop = System.currentTimeMillis() - rtspStoppedAtMs
+        val delayMs = (RTSP_CAMERA_RESTART_DELAY_MS - elapsedSinceStop).coerceAtLeast(0L)
+        mainHandler.postDelayed(start, delayMs)
+    }
+
     private fun stopRtspCamera() {
-        rtspCamera?.stopStream()
+        rtspStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        rtspStartRunnable = null
+        cancelRtspIdleStop()
+        val camera = rtspCamera
         rtspCamera = null
+        runCatching { camera?.stopStream() }
+            .onFailure { Log.e("AWA", "RTSP stream stop failed", it) }
+        runCatching { camera?.stopCamera() }
+            .onFailure { Log.e("AWA", "RTSP camera stop failed", it) }
+        if (camera != null) rtspStoppedAtMs = System.currentTimeMillis()
         _isPreviewActive.value = false
     }
 
@@ -576,13 +833,9 @@ class CameraViewModel : ViewModel() {
         if (rtspCamera == null) return
         Log.d("AWA", "Restarting RTSP camera — reason: $reason")
 
-        val viewToReattach = openGlView
         stopRtspCamera()
-        startRtspCamera()
-
-        if (viewToReattach != null && _showLocalPreview.value) {
-            attachRtspPreviewSurface(viewToReattach)
-        }
+        rtspWakeRequested = false
+        startRtspWakeListener()
     }
 
     // --- MJPEG (CameraX) pipeline ---
@@ -591,10 +844,14 @@ class CameraViewModel : ViewModel() {
         val ctx = appContext ?: return
         val owner = lifecycleOwner ?: return
         val preview = previewView ?: return
+        val generation = ++mjpegBindGeneration
         val s = _settings.value
 
         val providerFuture = ProcessCameraProvider.getInstance(ctx)
         providerFuture.addListener({
+            if (generation != mjpegBindGeneration || !_isServerRunning.value || !hasActiveClient || _streamMode.value != StreamMode.MJPEG) {
+                return@addListener
+            }
             val provider = providerFuture.get()
             cameraProvider = provider
 
@@ -644,9 +901,14 @@ class CameraViewModel : ViewModel() {
 
                             if (jpegViewerCount.get() > 0) {
                                 try {
+                                    val jpegQuality = _settings.value.jpegQuality
                                     val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
                                     val out = ByteArrayOutputStream()
-                                    yuvImage.compressToJpeg(Rect(0, 0, width, height), _settings.value.jpegQuality, out)
+                                    yuvImage.compressToJpeg(
+                                        Rect(0, 0, width, height),
+                                        jpegQuality,
+                                        out
+                                    )
                                     val jpegBytes = out.toByteArray()
                                     currentFrame = jpegBytes
                                     VideoStreamServer.latestFrame = jpegBytes
@@ -715,6 +977,7 @@ class CameraViewModel : ViewModel() {
     }
 
     private fun unbindCamera() {
+        mjpegBindGeneration++
         cameraProvider?.unbindAll()
         cameraExecutor?.shutdown()
         cameraExecutor = null
@@ -1082,7 +1345,8 @@ class CameraViewModel : ViewModel() {
     }
 
     override fun onCleared() {
-        hideLocalPreview()
+        stopRtspWakeListener()
+        hideLocalPreview(restoreRtspWakeListener = false)
         unbindCamera()
         stopRtspCamera()
         AwaDiscovery.unregister()

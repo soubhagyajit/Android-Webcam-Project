@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import com.pedro.encoder.utils.gl.AspectRatioMode
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
@@ -80,8 +81,10 @@ fun Preview(
         }
 
         AndroidView(
+            modifier = modifier.clipToBounds(),
             factory = {
                 openGlView.apply {
+                    setAspectRatioMode(AspectRatioMode.Adjust)
                     setOnTouchListener { view, event ->
                         scaleDetector.onTouchEvent(event)
                         if (event.action == MotionEvent.ACTION_UP) {

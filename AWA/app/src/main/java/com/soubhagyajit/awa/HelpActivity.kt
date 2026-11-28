@@ -110,7 +110,6 @@ fun HelpContent(modifier: Modifier = Modifier) {
     "exposure_index": 0,
     "zoom": 1.0,
     "stream_quality": 80,
-    "flip": false,
     "resolution_str": "1280x720",
     "camera": "back"
 }
@@ -122,7 +121,7 @@ fun HelpContent(modifier: Modifier = Modifier) {
             ApiEndpointCard(
                 method = "GET",
                 path = "/control",
-                description = "Get current control states.",
+                description = "Get current control states or apply query parameters. Omit camera to leave the selected camera unchanged.",
                 exampleJson = """
 {
     "focus_mode": 0,
@@ -130,7 +129,6 @@ fun HelpContent(modifier: Modifier = Modifier) {
     "exposure_index": 0,
     "zoom": 1.0,
     "stream_quality": 80,
-    "flip": false,
     "resolution_str": "1280x720",
     "camera": "back"
 }
@@ -150,7 +148,6 @@ fun HelpContent(modifier: Modifier = Modifier) {
     "exposure_index": 0,
     "zoom": 1.0,
     "stream_quality": 80,
-    "flip": false,
     "resolution_str": "1280x720",
     "camera": "back"
 }
@@ -166,11 +163,6 @@ fun HelpContent(modifier: Modifier = Modifier) {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(text = "Note:", fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "Zoom is not supported yet.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(vertical = 4.dp)
-                    )
                     TextButton(onClick = {
                         val intent = Intent(Intent.ACTION_VIEW, "https://github.com/soubhagyajit/Android-Webcam-Project".toUri())
                         context.startActivity(intent)

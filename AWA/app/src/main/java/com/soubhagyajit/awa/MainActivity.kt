@@ -61,6 +61,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -351,7 +352,7 @@ private fun CameraContent(camView: CameraViewModel) {
 
                     }
                 }
-                Box {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = {
                             isScreenBlanked = true
@@ -403,7 +404,7 @@ private fun CameraContent(camView: CameraViewModel) {
             ){
                 Icon (
                     imageVector = if (isServerRunning) Icons.Default.PowerSettingsNew else Icons.Default.PowerSettingsNew,
-                    contentDescription = if (isServerRunning) "Stop server" else "Start server",
+                    contentDescription = if (isServerRunning) "Stop Streaming" else "Start Streaming",
                     tint = if (isServerRunning) Color.Green else Color.Red,
                     modifier = Modifier.size(32.dp)
                 )
@@ -412,7 +413,7 @@ private fun CameraContent(camView: CameraViewModel) {
             // Right slot
             Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                 IconButton(onClick = { camView.switchCamera() }) {
-                    Icon(Icons.Default.Cameraswitch, contentDescription = "Flip Camera", tint = Color.White)
+                    Icon(Icons.Default.Cameraswitch, contentDescription = "Switch Camera", tint = Color.White)
                 }
             }
         }
@@ -460,6 +461,7 @@ fun SettingsPanel(
     val quality = settings.jpegQuality
     var sliderPosition by remember { mutableFloatStateOf(quality.toFloat()) }
     val streamMode by camView.streamMode
+    val discoveryEnabled by camView.wirelessDiscoveryEnabled
     val scrollState = rememberScrollState()
     val context = LocalContext.current
 
@@ -504,8 +506,6 @@ fun SettingsPanel(
                     ) {
                         StreamTypeSelector(camView = camView)
 
-                        Spacer(modifier = Modifier.height(16.dp))
-
                         ResolutionDropdown(camView = camView, settings = settings)
 
                         Spacer(modifier = Modifier.height(16.dp))
@@ -529,6 +529,18 @@ fun SettingsPanel(
                                 }
                             )
                             Spacer(modifier = Modifier.height(16.dp))
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Wireless discovery", color = Color.White)
+                                Text("Advertise this camera on the local network", color = Color.LightGray, fontSize = 12.sp)
+                            }
+                            Switch(checked = discoveryEnabled, onCheckedChange = camView::setWirelessDiscoveryEnabled)
                         }
                     }
 

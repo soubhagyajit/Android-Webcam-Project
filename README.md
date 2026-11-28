@@ -222,10 +222,35 @@ Change the resolution through the mobile application settings or the relevant co
 - Node.js and Yarn – for the desktop frontend.
 - Rust toolchain – for Tauri development.
 - Visual Studio C++ Build Tools – for Windows desktop builds.
+- On Windows, [vcpkg](https://learn.microsoft.com/vcpkg/get_started/overview) with the FFmpeg development package (headers and import libraries):
+
+  ```powershell
+  winget install --id LLVM.LLVM --exact
+  git clone https://github.com/microsoft/vcpkg.git "$env:USERPROFILE\vcpkg"
+  & "$env:USERPROFILE\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+  $env:VCPKG_ROOT = "$env:USERPROFILE\vcpkg"
+  $env:VCPKGRS_TRIPLET = "x64-windows"
+  $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+  setx VCPKG_ROOT $env:VCPKG_ROOT
+  setx VCPKGRS_TRIPLET $env:VCPKGRS_TRIPLET
+  setx LIBCLANG_PATH $env:LIBCLANG_PATH
+  cd CLIENT/tauri-client/src-tauri
+  & "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows --x-install-root="$env:VCPKG_ROOT/installed"
+  ```
+
+  Open a new terminal after `setx` so Cargo inherits the variables. The manifest pins FFmpeg 8.1.2 to match `ffmpeg-sys-next` and the bundled FFmpeg 8 runtime DLLs. LLVM supplies `libclang.dll` for bindgen. The checked-in FFmpeg DLLs are runtime files; they do not replace the development libraries needed to compile.
 
 You can use VS Code or your preferred development environment.
 
 ### Build AWC – Desktop Client
+
+From the repository root, start the Tauri development app with:
+
+```bash
+yarn tauri dev
+```
+
+To build a release package, run:
 
 ```bash
 cd CLIENT/tauri-client

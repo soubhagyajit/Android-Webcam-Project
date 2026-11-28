@@ -1,0 +1,25 @@
+{
+  "name": "awc-native-deps",
+  "version-string": "1.0.7",
+  "builtin-baseline": "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "features": [
+        "avcodec",
+        "avdevice",
+        "avfilter",
+        "avformat",
+        "swresample",
+        "swscale"
+      ]
+    }
+  ],
+  "overrides": [
+    {
+      "name": "ffmpeg",
+      "version": "8.1.2",
+      "port-version": 3
+    }
+  ]
+}

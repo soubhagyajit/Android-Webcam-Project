@@ -1,0 +1,8 @@
+{
+  "name": "android-webcam-project",
+  "private": true,
+  "packageManager": "yarn@1.22.22",
+  "scripts": {
+    "tauri": "yarn --cwd CLIENT/tauri-client tauri"
+  }
+}

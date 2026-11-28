@@ -8,7 +8,8 @@ import {
   getCurrentWindow,
   Window,
 } from "@tauri-apps/api/window";
-import { Menu, MenuItem, Submenu } from "@tauri-apps/api/menu";
+import { CheckMenuItem, Menu, MenuItem, Submenu } from "@tauri-apps/api/menu";
+import { emit } from "@tauri-apps/api/event";
 import { exit, relaunch } from "@tauri-apps/plugin-process";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useState } from "react";
@@ -19,6 +20,22 @@ function App() {
   const [isFirstRun, setIsFirstRun] = useState(null);
 
   const setupMenu = async () => {
+    const settings = await load("settings.json", { autoSave: false });
+    let showStats = await settings.get("showStats");
+    if (typeof showStats !== "boolean") showStats = true;
+    const showStatsItem = await CheckMenuItem.new({
+      id: "show-stats",
+      text: "Show Stats",
+      checked: showStats,
+      action: async () => {
+        showStats = !showStats;
+        await showStatsItem.setChecked(showStats);
+        await settings.set("showStats", showStats);
+        await settings.save();
+        await emit("stats-visibility-changed", { showStats });
+      },
+    });
+
     const menu = await Menu.new({
       items: [
         {
@@ -41,6 +58,7 @@ function App() {
           id: "tools",
           text: "Tools",
           items: [
+            showStatsItem,
             await MenuItem.new({
               id: "setup",
               text: "Run Setup Again",

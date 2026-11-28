@@ -36,6 +36,14 @@ object VideoStreamServer {
     data class ActivityResponse(val active: Boolean, val lease_ms: Long)
 
     @Serializable
+    data class StatsResponse(
+        val mobile_cpu_percent: Float?,
+        val mobile_battery_temp_c: Float?,
+        val mobile_fps: Float?,
+        val mobile_bandwidth_mbps: Float?
+    )
+
+    @Serializable
     data class FeaturesResponse(
         val resolutions: List<String>,
         val manual_focus: Boolean,
@@ -79,6 +87,16 @@ object VideoStreamServer {
 
     var featuresProvider: (() -> FeaturesResponse)? = null
     var settingsProvider: (() -> SettingsResponse)? = null
+    var statsProvider: (() -> StatsResponse)? = null
+
+    @Volatile private var mobileFps: Float? = null
+    @Volatile private var mjpegBandwidthMbps: Float? = null
+    @Volatile private var rtspBandwidthMbps: Float? = null
+
+    fun setMobileFps(fps: Float?) { mobileFps = fps }
+    fun setRtspBandwidthMbps(mbps: Float?) { rtspBandwidthMbps = mbps }
+    fun currentMjpegBandwidthMbps(): Float? = mjpegBandwidthMbps
+    fun currentRtspBandwidthMbps(): Float? = rtspBandwidthMbps
 
     // Returns null on success, or an error message String if rejected
     var onSettingsUpdated: ((SettingsUpdateRequest) -> String?)? = null
@@ -179,6 +197,10 @@ object VideoStreamServer {
                     } finally {
                         onUserDisconnected?.invoke()
                     }
+                }
+
+                get("/stats") {
+                    call.respond(statsProvider?.invoke() ?: StatsResponse(null, null, null, null))
                 }
 
                 get("/features") {
@@ -298,7 +320,11 @@ object VideoStreamServer {
                 val now = System.nanoTime()
                 if (now - windowStart >= 2_000_000_000L) {
                     val secs = (now - windowStart) / 1e9
-                    Log.d("AWA", "MJPEG out: ${"%.1f".format(frames / secs)} fps, ${(bytes / 1024 / secs).toLong()} KB/s")
+                    val fps = frames / secs
+                    val mbps = bytes * 8.0 / secs / 1_000_000.0
+                    mobileFps = fps.toFloat()
+                    mjpegBandwidthMbps = mbps.toFloat()
+                    Log.d("AWA", "MJPEG out: ${"%.1f".format(fps)} fps, ${(bytes / 1024 / secs).toLong()} KB/s")
                     frames = 0
                     bytes = 0L
                     windowStart = now

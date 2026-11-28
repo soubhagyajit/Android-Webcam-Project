@@ -16,6 +16,9 @@ function Home() {
   const [mode, setMode] = useState("usb");
   const [phoneIP, setPhoneIP] = useState("127.0.0.1");
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
+  const [flipH, setFlipH] = useState(false);
+  const [flipV, setFlipV] = useState(false);
+  const [showStats, setShowStats] = useState(true);
 
   const [streamProtocol, setStreamProtocol] = useState("mjpeg");
   const [httpPort, setHttpPort] = useState("8080");
@@ -38,6 +41,17 @@ function Home() {
   const [vc, setVc] = useState(false);
   const [previewActive, setPreviewActive] = useState(false);
   const [feedActive, setFeedActive] = useState(false);
+  const [decoderMode, setDecoderMode] = useState("none");
+  const [stats, setStats] = useState({
+    mobile_cpu_percent: null,
+    mobile_battery_temp_c: null,
+    mobile_fps: null,
+    mobile_bandwidth_mbps: null,
+    client_cpu_percent: null,
+    client_temperature_c: null,
+    client_fps: null,
+    client_rx_mbps: null,
+  });
 
   // UI states
   const [connectButtonText, setConnectButtonText] = useState("Connect");
@@ -102,6 +116,7 @@ function Home() {
   const streamConfigRef = useRef(null);
   const feedActiveRef = useRef(false);
   const feedTransitionRef = useRef(false);
+  const feedSyncInFlightRef = useRef(false);
   const senderRetryAtRef = useRef(0);
   const senderRetryCountRef = useRef(0);
   const senderRetryBlockedRef = useRef(false);
@@ -114,6 +129,12 @@ function Home() {
   const lastFeedDemandRef = useRef(null);
   const skipInitialResolutionRestartRef = useRef(true);
   const previewTimerRef = useRef(null);
+  const activityClientIdRef = useRef(null);
+  const activityBaseRef = useRef(null);
+  const activityLastSentRef = useRef(0);
+  const activityLeaseActiveRef = useRef(false);
+  const activityRequestRef = useRef(null);
+  const phoneDisconnectingRef = useRef(false);
 
   const logDiagnostic = (event, details = {}) => {
     const message = JSON.stringify({ at: new Date().toISOString(), event, ...details });
@@ -149,6 +170,13 @@ function Home() {
       try {
         const store = await load("settings.json", { autoSave: false });
         settingsStore.current = store;
+        const savedFlip = await store.get("flip");
+        if (savedFlip && typeof savedFlip === "object") {
+          setFlipH(!!savedFlip.h);
+          setFlipV(!!savedFlip.v);
+        }
+        const savedShowStats = await store.get("showStats");
+        if (typeof savedShowStats === "boolean") setShowStats(savedShowStats);
         const savedMode = await store.get("connectionMode");
         const savedIP = await store.get("phoneIP");
         const lastWifiDevice = await store.get("lastWifiDevice");
@@ -191,6 +219,41 @@ function Home() {
 
   useEffect(() => {
     if (!preferencesLoaded) return;
+    invoke("set_flip", { horizontal: flipH, vertical: flipV }).catch((e) =>
+      console.error("set_flip failed:", e),
+    );
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("flip", { h: flipH, v: flipV })
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save flip settings:", e));
+    }
+  }, [flipH, flipV, preferencesLoaded]);
+
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("showStats", showStats)
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save stats visibility setting:", e));
+    }
+  }, [showStats, preferencesLoaded]);
+
+  useEffect(() => {
+    let unlisten;
+    listen("stats-visibility-changed", (event) => {
+      setShowStats(!!event.payload?.showStats);
+    }).then((stopListening) => {
+      unlisten = stopListening;
+    });
+    return () => unlisten?.();
+  }, []);
+
+  useEffect(() => {
+    if (!preferencesLoaded) return;
     const isInitialEffect = firstModeEffect.current;
     firstModeEffect.current = false;
     if (mode === "usb") {
@@ -206,7 +269,7 @@ function Home() {
   useEffect(() => {
     if (!preferencesLoaded || mode !== "wifi") {
       scanSequenceRef.current += 1;
-      invoke("cancel_device_scan").catch(() => {});
+      invoke("cancel_device_scan").catch(() => { });
       setWifiScanning(false);
       return;
     }
@@ -249,7 +312,7 @@ function Home() {
     return () => {
       disposed = true;
       scanSequenceRef.current += 1;
-      invoke("cancel_device_scan").catch(() => {});
+      invoke("cancel_device_scan").catch(() => { });
       unlisten.forEach((stop) => stop());
     };
   }, [mode, preferencesLoaded]);
@@ -292,137 +355,169 @@ function Home() {
   useEffect(() => {
     let disposed = false;
     const syncFeedDemand = async () => {
-      if (disposed || feedTransitionRef.current) return;
-      const config = streamConfigRef.current;
-      let cameraConnectedRaw = false;
-      if (isConnected && vc) {
-        try { cameraConnectedRaw = await invoke("cam_client_connected"); } catch (_) {}
-      }
-      const now = Date.now();
-      const cameraDetectionEnabled = isConnected && vc;
-      if (!cameraDetectionEnabled) {
-        cameraUseCandidateRef.current = false;
-        cameraUseCandidateSinceRef.current = now;
-        cameraDemandRef.current = false;
-      } else if (cameraConnectedRaw !== cameraUseCandidateRef.current) {
-        cameraUseCandidateRef.current = cameraConnectedRaw;
-        cameraUseCandidateSinceRef.current = now;
-      }
-
-      const cameraStateStableFor = now - cameraUseCandidateSinceRef.current;
-      if (cameraDetectionEnabled && cameraUseCandidateRef.current) {
-        if (!cameraDemandRef.current && cameraStateStableFor >= 2000) {
-          cameraDemandRef.current = true;
-        }
-      } else if (cameraDetectionEnabled) {
-        cameraDemandRef.current = false;
-      }
-
-      if (lastCameraUseRef.current !== cameraConnectedRaw) {
-        lastCameraUseRef.current = cameraConnectedRaw;
-        logDiagnostic("softcam-consumer-state", {
-          connectedToPhone: isConnected,
-          virtualCameraEnabled: vc,
-          rawConnected: cameraConnectedRaw,
-          stableConsumerConnected: cameraDemandRef.current,
-          stableForMs: cameraStateStableFor,
-        });
-      }
-      const cameraInUse = cameraDemandRef.current;
-      if (lastStableCameraUseRef.current !== cameraInUse) {
-        lastStableCameraUseRef.current = cameraInUse;
-        logDiagnostic("softcam-stable-consumer-state", {
-          virtualCameraEnabled: vc,
-          consumerConnected: cameraInUse,
-          rawConnected: cameraConnectedRaw,
-          stableForMs: cameraStateStableFor,
-        });
-      }
-      const wanted = !!config && isConnected && (previewActive || cameraInUse);
-      if (lastFeedDemandRef.current !== wanted) {
-        lastFeedDemandRef.current = wanted;
-        logDiagnostic("phone-feed-demand", {
-          wanted,
-          previewActive,
-          virtualCameraEnabled: vc,
-          consumerConnected: cameraInUse,
-          rawConsumerConnected: cameraConnectedRaw,
-          consumerStateStableForMs: cameraStateStableFor,
-          senderBelievedRunning: feedActiveRef.current,
-        });
-      }
-      const nativeFeedRunning = await invoke("sender_is_running").catch(() => false);
-      if (feedActiveRef.current && !nativeFeedRunning) {
-        feedActiveRef.current = false;
-        setFeedActive(false);
-        const now = Date.now();
-        const hadStableRun = now - senderStartedAtRef.current >= 10_000;
-        senderRetryCountRef.current = hadStableRun ? 1 : senderRetryCountRef.current + 1;
-        senderStartedAtRef.current = 0;
-        const endReason = await invoke("sender_last_end_reason").catch(() => "unknown");
-        logDiagnostic("sender-ended", {
-          wanted,
-          retryCount: senderRetryCountRef.current,
-          hadStableRun,
-          endReason,
-        });
-
-        if (wanted && senderRetryCountRef.current >= 3) {
-          senderRetryBlockedRef.current = true;
-          updateStatus("Phone feed stopped after repeated disconnects. Reconnect the phone to retry.", "error");
-        } else if (wanted) {
-          const retryDelay = senderRetryCountRef.current === 1 ? 1200 : 4000;
-          senderRetryAtRef.current = now + retryDelay;
-          updateStatus("Phone feed interrupted; retrying…", "error");
-        }
-      } else if (!feedActiveRef.current && nativeFeedRunning) {
-        feedActiveRef.current = true;
-        setFeedActive(true);
-      }
-      if (wanted && senderRetryBlockedRef.current) return;
-      if (!feedActiveRef.current && wanted && Date.now() < senderRetryAtRef.current) return;
-      if (wanted === feedActiveRef.current) return;
-      const senderStopping = await invoke("sender_is_stopping").catch(() => false);
-      if (wanted && senderStopping) {
-        logDiagnostic("sender-start-deferred", { reason: "previous sender is still stopping" });
-        return;
-      }
-      feedTransitionRef.current = true;
+      if (disposed || phoneDisconnectingRef.current || feedTransitionRef.current || feedSyncInFlightRef.current) return;
+      feedSyncInFlightRef.current = true;
       try {
-        if (wanted) {
-          logDiagnostic("sender-start-request", {
-            source: config.source,
-            previewActive,
-            virtualCameraEnabled: vc,
-            consumerConnected: cameraInUse,
-          });
-          const started = await invoke("start_sender", {
-            source: config.source,
-            url: config.url,
-            onFrame: createPreviewChannel(),
-          });
-          logDiagnostic("sender-start-result", { started });
-          if (!started) {
-            senderRetryAtRef.current = Date.now() + 1200;
-            return;
+        const config = streamConfigRef.current;
+        let cameraConnectedRaw = false;
+        if (isConnected && vc) {
+          try { cameraConnectedRaw = await invoke("cam_client_connected"); } catch (_) { }
+          if (disposed || phoneDisconnectingRef.current) return;
+        }
+        const now = Date.now();
+        const cameraDetectionEnabled = isConnected && vc;
+        if (!cameraDetectionEnabled) {
+          cameraUseCandidateRef.current = false;
+          cameraUseCandidateSinceRef.current = now;
+          cameraDemandRef.current = false;
+        } else if (cameraConnectedRaw !== cameraUseCandidateRef.current) {
+          cameraUseCandidateRef.current = cameraConnectedRaw;
+          cameraUseCandidateSinceRef.current = now;
+        }
+
+        const cameraStateStableFor = now - cameraUseCandidateSinceRef.current;
+        if (cameraDetectionEnabled && cameraUseCandidateRef.current) {
+          if (!cameraDemandRef.current && cameraStateStableFor >= 2000) {
+            cameraDemandRef.current = true;
           }
-          feedActiveRef.current = true;
-          setFeedActive(true);
-          senderStartedAtRef.current = Date.now();
-          updateStatus(previewActive ? "Connecting to phone preview…" : "Connecting phone feed to virtual camera…", "idle");
-        } else {
-          logDiagnostic("sender-stop-request", {
+        } else if (cameraDetectionEnabled) {
+          cameraDemandRef.current = false;
+        }
+
+        if (lastCameraUseRef.current !== cameraConnectedRaw) {
+          lastCameraUseRef.current = cameraConnectedRaw;
+          logDiagnostic("softcam-consumer-state", {
+            connectedToPhone: isConnected,
+            virtualCameraEnabled: vc,
+            rawConnected: cameraConnectedRaw,
+            stableConsumerConnected: cameraDemandRef.current,
+            stableForMs: cameraStateStableFor,
+          });
+        }
+        const cameraInUse = cameraDemandRef.current;
+        if (lastStableCameraUseRef.current !== cameraInUse) {
+          lastStableCameraUseRef.current = cameraInUse;
+          logDiagnostic("softcam-stable-consumer-state", {
+            virtualCameraEnabled: vc,
+            consumerConnected: cameraInUse,
+            rawConnected: cameraConnectedRaw,
+            stableForMs: cameraStateStableFor,
+          });
+        }
+        const wanted = !!config && isConnected && (previewActive || cameraInUse);
+        if (lastFeedDemandRef.current !== wanted) {
+          lastFeedDemandRef.current = wanted;
+          logDiagnostic("phone-feed-demand", {
+            wanted,
             previewActive,
             virtualCameraEnabled: vc,
             consumerConnected: cameraInUse,
+            rawConsumerConnected: cameraConnectedRaw,
+            consumerStateStableForMs: cameraStateStableFor,
+            senderBelievedRunning: feedActiveRef.current,
           });
-          await invoke("stop_sender");
+        }
+        const nativeFeedRunning = await invoke("sender_is_running").catch(() => false);
+        if (disposed || phoneDisconnectingRef.current) return;
+        if (config?.source === "rtsp" && (feedActiveRef.current || nativeFeedRunning)) {
+          const mode = await invoke("sender_decoder_mode").catch(() => "starting");
+          setDecoderMode(mode);
+        } else {
+          setDecoderMode("none");
+        }
+        if (feedActiveRef.current && !nativeFeedRunning) {
           feedActiveRef.current = false;
           setFeedActive(false);
-          if (isConnected) updateStatus("Connected · waiting for camera use", "idle");
+          const now = Date.now();
+          const hadStableRun = now - senderStartedAtRef.current >= 10_000;
+          await releaseActivityLease();
+          if (disposed || phoneDisconnectingRef.current) return;
+          senderRetryCountRef.current = hadStableRun ? 1 : senderRetryCountRef.current + 1;
+          senderStartedAtRef.current = 0;
+          const endReason = await invoke("sender_last_end_reason").catch(() => "unknown");
+          logDiagnostic("sender-ended", {
+            wanted,
+            retryCount: senderRetryCountRef.current,
+            hadStableRun,
+            endReason,
+          });
+
+          if (wanted && senderRetryCountRef.current >= 3) {
+            senderRetryBlockedRef.current = true;
+            updateStatus("Phone feed stopped after repeated disconnects. Reconnect the phone to retry.", "error");
+          } else if (wanted) {
+            const retryDelay = senderRetryCountRef.current === 1 ? 1200 : 4000;
+            senderRetryAtRef.current = now + retryDelay;
+            updateStatus("Phone feed interrupted; retrying…", "error");
+          }
+        } else if (!feedActiveRef.current && nativeFeedRunning) {
+          feedActiveRef.current = true;
+          setFeedActive(true);
+        }
+        if (!wanted && activityLeaseActiveRef.current) await releaseActivityLease();
+        if (disposed || phoneDisconnectingRef.current) return;
+        if (wanted && feedActiveRef.current && Date.now() - activityLastSentRef.current >= 5000) {
+          await requestActivityHeartbeat();
+          if (disposed || phoneDisconnectingRef.current) return;
+        }
+        if (wanted && senderRetryBlockedRef.current) return;
+        if (!feedActiveRef.current && wanted && Date.now() < senderRetryAtRef.current) return;
+        if (wanted === feedActiveRef.current) return;
+        const senderStopping = await invoke("sender_is_stopping").catch(() => false);
+        if (disposed || phoneDisconnectingRef.current) return;
+        if (wanted && senderStopping) {
+          logDiagnostic("sender-start-deferred", { reason: "previous sender is still stopping" });
+          return;
+        }
+        if (wanted && !feedActiveRef.current) {
+          await requestActivityHeartbeat();
+          if (disposed || phoneDisconnectingRef.current || !activityLeaseActiveRef.current) return;
+        }
+        feedTransitionRef.current = true;
+        try {
+          if (wanted) {
+            logDiagnostic("sender-start-request", {
+              source: config.source,
+              previewActive,
+              virtualCameraEnabled: vc,
+              consumerConnected: cameraInUse,
+            });
+            const started = await invoke("start_sender", {
+              source: config.source,
+              url: config.url,
+              onFrame: createPreviewChannel(),
+            });
+            if (phoneDisconnectingRef.current) {
+              if (started) await invoke("stop_sender").catch(() => { });
+              feedActiveRef.current = false;
+              setFeedActive(false);
+              return;
+            }
+            logDiagnostic("sender-start-result", { started });
+            if (!started) {
+              senderRetryAtRef.current = Date.now() + 1200;
+              return;
+            }
+            feedActiveRef.current = true;
+            setFeedActive(true);
+            senderStartedAtRef.current = Date.now();
+            updateStatus(previewActive ? "Connecting to phone preview…" : "Connecting phone feed to virtual camera…", "idle");
+          } else {
+            logDiagnostic("sender-stop-request", {
+              previewActive,
+              virtualCameraEnabled: vc,
+              consumerConnected: cameraInUse,
+            });
+            await invoke("stop_sender");
+            feedActiveRef.current = false;
+            setFeedActive(false);
+            if (isConnected) updateStatus("Connected · waiting for camera use", "idle");
+          }
+        } finally {
+          feedTransitionRef.current = false;
         }
       } finally {
-        feedTransitionRef.current = false;
+        feedSyncInFlightRef.current = false;
       }
     };
     syncFeedDemand();
@@ -503,7 +598,7 @@ function Home() {
               : [device, ...current]);
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     try {
       await invoke("cancel_device_scan");
@@ -573,6 +668,7 @@ function Home() {
 
     try {
       await waitForSenderShutdown();
+      phoneDisconnectingRef.current = false;
       const response = await fetchUrl(`http://${phoneIP}:${httpPort}/features`);
       const features = await response.json();
 
@@ -612,6 +708,11 @@ function Home() {
       setModeIndicator("streaming");
       updateStatus("Connected · waiting for camera use", "idle");
       startPreviewWindow();
+      activityBaseRef.current = `http://${phoneIP}:${features.server_port || Number(httpPort) || 8080}`;
+      activityClientIdRef.current = globalThis.crypto?.randomUUID?.()
+        || `awc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      activityLastSentRef.current = 0;
+      activityLeaseActiveRef.current = false;
 
       if (features.resolutions) {
         setResolutions(features.resolutions);
@@ -630,21 +731,24 @@ function Home() {
   };
 
   const handleDisconnect = async () => {
+    phoneDisconnectingRef.current = true;
+    setIsConnected(false);
+    await stopActivityPolling();
     logDiagnostic("phone-disconnect-requested", {
       virtualCameraEnabled: vc,
       senderBelievedRunning: feedActiveRef.current,
     });
-    setIsConnected(false);
     setConnectButtonDisable(true);
     setConnectButtonText("Connect");
     setShowControls(false);
 
     streamConfigRef.current = null;
     setPreviewActive(false);
-    invoke("set_preview_enabled", { enabled: false }).catch(() => {});
+    invoke("set_preview_enabled", { enabled: false }).catch(() => { });
     if (previewTimerRef.current) clearTimeout(previewTimerRef.current);
     previewTimerRef.current = null;
     feedActiveRef.current = false;
+    setDecoderMode("none");
     senderRetryAtRef.current = 0;
     senderRetryCountRef.current = 0;
     senderRetryBlockedRef.current = false;
@@ -674,6 +778,59 @@ function Home() {
     } finally {
       setConnectButtonDisable(false);
     }
+  };
+
+  const stopActivityPolling = async () => {
+    if (activityRequestRef.current) await activityRequestRef.current;
+    await releaseActivityLease();
+    activityClientIdRef.current = null;
+    activityBaseRef.current = null;
+    activityLastSentRef.current = 0;
+    activityRequestRef.current = null;
+  };
+
+  const requestActivityHeartbeat = async () => {
+    if (activityRequestRef.current) {
+      await activityRequestRef.current;
+      return;
+    }
+    if (activityLeaseActiveRef.current && Date.now() - activityLastSentRef.current < 5000) return;
+    activityLastSentRef.current = Date.now();
+    const request = heartbeatActivity().finally(() => {
+      if (activityRequestRef.current === request) activityRequestRef.current = null;
+    });
+    activityRequestRef.current = request;
+    await request;
+  };
+
+  const heartbeatActivity = async () => {
+    const base = activityBaseRef.current;
+    const clientId = activityClientIdRef.current;
+    if (!base || !clientId) return;
+    try {
+      const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { timeoutMs: 2000 });
+      if (!response.ok) throw new Error(`Activity endpoint returned HTTP ${response.status}`);
+      activityLeaseActiveRef.current = true;
+    } catch (error) {
+      activityLeaseActiveRef.current = false;
+      console.warn("Phone activity heartbeat failed:", error);
+    }
+  };
+
+  const releaseActivityLease = async () => {
+    if (activityRequestRef.current) await activityRequestRef.current;
+    const base = activityBaseRef.current;
+    const clientId = activityClientIdRef.current;
+    if (base && clientId && activityLeaseActiveRef.current) {
+      try {
+        const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { method: "DELETE", timeoutMs: 2000 });
+        if (!response.ok) throw new Error(`Activity release returned HTTP ${response.status}`);
+      } catch (error) {
+        console.warn("Could not release phone activity lease:", error);
+      }
+    }
+    activityLeaseActiveRef.current = false;
+    activityLastSentRef.current = 0;
   };
 
   const waitForSenderShutdown = async () => {
@@ -866,6 +1023,62 @@ function Home() {
       clearTimeout(timer);
     }
   };
+
+  useEffect(() => {
+    if (!isConnected || !showStats) {
+      setStats({
+        mobile_cpu_percent: null,
+        mobile_battery_temp_c: null,
+        mobile_fps: null,
+        mobile_bandwidth_mbps: null,
+        client_cpu_percent: null,
+        client_temperature_c: null,
+        client_fps: null,
+        client_rx_mbps: null,
+      });
+      return;
+    }
+
+    let disposed = false;
+    let inFlight = false;
+    const pollStats = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      const base = activityBaseRef.current || serverURL;
+      const [phoneStats, clientStats] = await Promise.all([
+        fetchUrl(`${base}/stats`, { timeoutMs: 1500 })
+          .then((response) => response.ok ? response.json() : null)
+          .catch(() => null),
+        invoke("sender_stats").catch(() => null),
+      ]);
+      if (!disposed) {
+        setStats({
+          mobile_cpu_percent: phoneStats?.mobile_cpu_percent ?? null,
+          mobile_battery_temp_c: phoneStats?.mobile_battery_temp_c ?? null,
+          mobile_fps: phoneStats?.mobile_fps ?? null,
+          mobile_bandwidth_mbps: phoneStats?.mobile_bandwidth_mbps ?? null,
+          client_cpu_percent: clientStats?.client_cpu_percent ?? null,
+          client_temperature_c: clientStats?.client_temperature_c ?? null,
+          client_fps: clientStats?.client_fps ?? null,
+          client_rx_mbps: clientStats?.client_rx_mbps ?? null,
+        });
+      }
+      inFlight = false;
+    };
+
+    pollStats();
+    const timer = setInterval(pollStats, 1000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [isConnected, serverURL, showStats]);
+
+  const formatStat = (value, unit, digits = 1) =>
+    value == null || !Number.isFinite(Number(value))
+      ? "—"
+      : `${Number(value).toFixed(digits)}${unit}`;
+
   return (
     <>
       <div className="flex h-screen bg-slate-950 text-slate-200">
@@ -899,9 +1112,28 @@ function Home() {
 
           <div className="space-y-4">
             <div className="space-y-2">
+
+              <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                Select Mode (USB or WIFI):
+              </label>
+              <select
+                value={mode}
+                onChange={(e) => {
+                  setMode(e.target.value);
+                }}
+                id="connectionMode"
+                className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+              >
+                <option className="bg-white" value="usb">
+                  USB
+                </option>
+                <option className="" value="wifi">
+                  WIFI
+                </option>
+              </select>
               {mode === "usb" && (
                 <>
-                  <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                  <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
                     Select Your Device:
                   </label>
                   <div className="flex gap-2 items-center">
@@ -947,28 +1179,10 @@ function Home() {
                   </div>
                 </>
               )}
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Select Mode (USB or WIFI):
-              </label>
-              <select
-                value={mode}
-                onChange={(e) => {
-                  setMode(e.target.value);
-                }}
-                id="connectionMode"
-                className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
-              >
-                <option className="bg-white" value="usb">
-                  USB
-                </option>
-                <option className="" value="wifi">
-                  WIFI
-                </option>
-              </select>
               {mode === "wifi" && (
                 <div className="space-y-3" id="serverURL">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                    <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
                       Devices on your network
                     </label>
                     <button
@@ -1012,7 +1226,7 @@ function Home() {
                           >
                             <span className="min-w-0 text-left">
                               <span className="block truncate text-xs font-medium">{device.name || "AWA device"}</span>
-                              <span className={`block text-[11px] ${unavailable ? "text-red-300" : state === "ready" ? "text-emerald-300" : "text-slate-500"}`}>
+                              <span className={`block text-[11px] ${unavailable ? "text-red-300" : state === "ready" ? "text-emerald-300" : "text-slate-400"}`}>
                                 {device.ip}:{device.port}
                                 {checking ? " · Checking…" : unavailable ? " · Connection failed" : state === "ready" ? " · Ready" : ""}
                               </span>
@@ -1070,9 +1284,9 @@ function Home() {
                   </div>
                 </div>
               )}
-              {/* Temporarily disabled Stream Mode selector; protocol detection remains active in handleConnect.
+              {/* Temporarily disabled Stream Mode selector; protocol detection remains active in handleConnect and detects the correct protocol automatically.
               <div>
-                <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
                   Select Stream Mode (MJPEG or RTSP):
                 </label>
                 <select
@@ -1113,7 +1327,7 @@ function Home() {
               className="min-w-0 space-y-4 border-0 p-0 pt-2 disabled:opacity-50"
             >
               <div className="flex items-center justify-between">
-                <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
                   Camera Controls
                 </label>
                 <button
@@ -1154,7 +1368,7 @@ function Home() {
 
               <div className="space-y-1.5">
                 <div className="flex justify-between items-center">
-                  <span className="text-[10px] text-slate-500 font-bold uppercase">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">
                     Resolution
                   </span>
                   <span className="text-[9px] text-brand-400 font-mono">
@@ -1183,7 +1397,7 @@ function Home() {
 
               <div className="space-y-2">
                 <div className="flex justify-between items-center">
-                  <span className="text-[10px] text-slate-500 font-bold uppercase">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">
                     Focus Mode
                   </span>
                   <select
@@ -1220,7 +1434,7 @@ function Home() {
                 {focusMode === "1" && (
                   <div className="space-y-1">
                     <div className="flex justify-between items-center mb-1">
-                      <span className="text-[9px] text-slate-500">
+                      <span className="text-[9px] text-slate-400">
                         Distance
                       </span>
                       <span className="text-[9px] text-brand-400 font-mono">
@@ -1247,7 +1461,7 @@ function Home() {
                       }}
                       className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500"
                     />
-                    <div className="flex justify-between text-[8px] text-slate-500 uppercase">
+                    <div className="flex justify-between text-[8px] text-slate-400 uppercase">
                       <span>Infinity</span>
                       <span>Macro</span>
                     </div>
@@ -1257,7 +1471,7 @@ function Home() {
 
               <div className="space-y-2 pt-2 border-t border-slate-800/50">
                 <div className="flex justify-between items-center mb-1">
-                  <span className="text-[10px] text-slate-500 font-bold uppercase">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">
                     Zoom
                   </span>
                   <span className="text-[9px] text-brand-400 font-mono">
@@ -1291,7 +1505,7 @@ function Home() {
                   className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500 disabled:opacity-30 disabled:cursor-not-allowed"
                   aria-label="Zoom"
                 />
-                <div className="flex justify-between text-[8px] text-slate-500 uppercase">
+                <div className="flex justify-between text-[8px] text-slate-400 uppercase">
                   <span>{deviceFeatures?.zoom_min ?? "—"}x</span>
                   <span>{deviceFeatures?.zoom_max ?? "—"}x</span>
                 </div>
@@ -1299,7 +1513,7 @@ function Home() {
 
               <div className="space-y-2 pt-2 border-t border-slate-800/50">
                 <div className="flex justify-between items-center mb-1">
-                  <span className="text-[10px] text-slate-500 font-bold uppercase">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">
                     Exposure
                   </span>
                   <span className="text-[9px] text-brand-400 font-mono">
@@ -1327,7 +1541,7 @@ function Home() {
                   }}
                   className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500 disabled:opacity-30 disabled:cursor-not-allowed"
                 />
-                <div className="flex justify-between text-[8px] text-slate-500 uppercase">
+                <div className="flex justify-between text-[8px] text-slate-400 uppercase">
                   <span>Darker</span>
                   <span>Brighter</span>
                 </div>
@@ -1336,9 +1550,26 @@ function Home() {
           )}
 
           <div className="space-y-3 pt-2 border-t border-slate-800">
-            <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+            <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
               Tools
             </label>
+            <div className="grid grid-cols-2 gap-2 pt-2">
+              <button
+                onClick={() => setFlipH((active) => !active)}
+                aria-pressed={flipH}
+                className={`w-full border ${flipH ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700"} text-slate-300 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2`}
+              >
+                Flip Horizontal
+              </button>
+              <button
+                onClick={() => setFlipV((active) => !active)}
+                aria-pressed={flipV}
+                className={`w-full border ${flipV ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700"} text-slate-300 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2`}
+              >
+                Flip Vertical
+              </button>
+            </div>
+
             <button
               id="startVirtualCamBtn"
               disabled={false}
@@ -1349,19 +1580,33 @@ function Home() {
             >
               {!vc ? "Start Virtual Cam" : "Stop"}
             </button>
+
+
           </div>
 
           <div className="mt-auto p-4 bg-slate-900/80 rounded-xl border border-slate-800/50 shrink-0">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs text-slate-500">Status</span>
-              <span
-                id="modeIndicator"
-                role="status"
-                aria-label={`Connection state: ${status.state}`}
-                className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${status.state === "error" ? "bg-red-500/15 text-red-300" : status.state === "active" || isConnected ? "bg-emerald-500/15 text-emerald-300" : "bg-slate-700 text-slate-300"}`}
-              >
-                {status.state}
-              </span>
+              <span className="text-xs text-slate-400">Status</span>
+              <div className="flex items-center gap-2">
+                {streamProtocol === "rtsp" && decoderMode !== "none" && (
+                  <span
+                    role="status"
+                    aria-label={`Video decoder: ${decoderMode}`}
+                    title={`RTSP ${decoderMode} decoding`}
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${decoderMode === "hardware" ? "bg-cyan-500/15 text-cyan-300" : decoderMode === "software" ? "bg-amber-500/15 text-amber-300" : "bg-slate-700 text-slate-300"}`}
+                  >
+                    {decoderMode === "hardware" ? "HW decode" : decoderMode === "software" ? "SW decode" : "Decoding"}
+                  </span>
+                )}
+                <span
+                  id="modeIndicator"
+                  role="status"
+                  aria-label={`Connection state: ${status.state}`}
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${status.state === "error" ? "bg-red-500/15 text-red-300" : status.state === "active" || isConnected ? "bg-emerald-500/15 text-emerald-300" : "bg-slate-700 text-slate-300"}`}
+                >
+                  {status.state}
+                </span>
+              </div>
             </div>
             <div
               id="status"
@@ -1371,6 +1616,25 @@ function Home() {
             >
               {status.message}
             </div>
+            {isConnected && showStats && (
+              <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-800 pt-3 text-[11px]">
+                <div className="col-span-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Live stats</div>
+                <div className="space-y-1">
+                  <div className="font-semibold text-slate-300">Phone</div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">Battery temp</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">Send</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
+                </div>
+                <div className="space-y-1">
+                  <div className="font-semibold text-slate-300">Client</div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.client_cpu_percent, "%")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">Temp</span><span>{formatStat(stats.client_temperature_c, "°C")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.client_fps, " fps")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">Receive</span><span>{formatStat(stats.client_rx_mbps, " Mbps")}</span></div>
+                </div>
+              </div>
+            )}
           </div>
         </aside>
 
@@ -1455,6 +1719,8 @@ function Home() {
                 width={streamData.width}
                 height={streamData.height}
                 frameHandlerRef={previewHandlerRef}
+                flipH={flipH}
+                flipV={flipV}
               />
             </div>
             {isConnected && (

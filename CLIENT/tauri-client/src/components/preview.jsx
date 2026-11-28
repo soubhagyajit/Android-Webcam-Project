@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef }) {
+export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef, flipH, flipV }) {
   const videoRef = useRef(null);
   const phoneConnectedRef = useRef(phoneConnected);
   const showPreviewRef = useRef(showPreview);
@@ -117,6 +117,7 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
         ref={videoRef}
         id="videoStream"
         className={`${showPreview && hasLiveFrame ? "block" : "hidden"} max-w-full max-h-full rounded-2xl border border-slate-700/50 video-glow object-contain transition-all duration-500`}
+        style={{ transform: `scale(${flipH ? -1 : 1}, ${flipV ? -1 : 1})` }}
         aria-label="Live camera preview"
       />
       {(!showPreview || !hasLiveFrame) && (

@@ -121,6 +121,7 @@ fn start_cam(height: u32, width: u32) {
             }
         }
 
+        crate::flip::flip_in_place(&mut rgb_frame, width as usize, height as usize);
         if let Err(e) = dev.write_all(&rgb_frame) {
             eprintln!("Failed writing frame to v4l2loopback: {:?}", e);
         }

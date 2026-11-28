@@ -301,6 +301,7 @@ fn start_cam(height: u32, width: u32) {
                 if !decode_jpeg_to_bgr(&jpeg_bytes, width, height, &mut bgr_scratch) {
                     continue;
                 }
+                crate::flip::flip_in_place(&mut bgr_scratch, width as usize, height as usize);
                 unsafe { scSendFrame(cam, bgr_scratch.as_ptr()) };
                 last_frame_at = Instant::now();
                 last_real_frame_at = Some(last_frame_at);
@@ -316,6 +317,7 @@ fn start_cam(height: u32, width: u32) {
                 // only the JPEG branch filled `bgr_scratch`, so in RTSP mode any
                 // repeat re-sent an all-zero (black) buffer.
                 bgr_scratch = bgr_bytes;
+                crate::flip::flip_in_place(&mut bgr_scratch, width as usize, height as usize);
                 unsafe { scSendFrame(cam, bgr_scratch.as_ptr()) };
                 last_frame_at = Instant::now();
                 last_real_frame_at = Some(last_frame_at);

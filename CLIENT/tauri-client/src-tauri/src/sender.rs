@@ -5,10 +5,10 @@ use crate::vc::{cam_client_connected, is_cam_active, is_cam_running, push_frame,
 use ffmpeg_next as ff;
 use ffmpeg_sys_next as ffi;
 use image::{ImageFormat, RgbImage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -24,9 +24,140 @@ static PREVIEW_PENDING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static NEXT_PREVIEW_FRAME_ID: AtomicU32 = AtomicU32::new(1);
 static PREVIEW_ENABLED: AtomicBool = AtomicBool::new(false);
 static LAST_SENDER_END_REASON: Mutex<String> = Mutex::new(String::new());
+const DECODER_NONE: u8 = 0;
+const DECODER_STARTING: u8 = 1;
+const DECODER_HARDWARE: u8 = 2;
+const DECODER_SOFTWARE: u8 = 3;
+static DECODER_MODE: AtomicU8 = AtomicU8::new(DECODER_NONE);
 
 static HW_DECODE_ENABLED: AtomicBool = AtomicBool::new(true);
 static HW_DECODE_FAILED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
+
+static CLIENT_FRAMES: AtomicU64 = AtomicU64::new(0);
+static CLIENT_BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct CpuSnapshot {
+    busy: u64,
+    total: u64,
+}
+
+#[derive(Clone, Copy)]
+struct MetricsSample {
+    at: Instant,
+    frames: u64,
+    bytes: u64,
+}
+
+static LAST_CPU_SNAPSHOT: Mutex<Option<CpuSnapshot>> = Mutex::new(None);
+static LAST_METRICS_SAMPLE: Mutex<Option<MetricsSample>> = Mutex::new(None);
+
+#[derive(Serialize)]
+pub struct SenderStats {
+    client_cpu_percent: Option<f32>,
+    client_temperature_c: Option<f32>,
+    client_fps: Option<f32>,
+    client_rx_mbps: Option<f32>,
+}
+
+#[tauri::command]
+pub fn sender_stats() -> SenderStats {
+    let client_cpu_percent = current_cpu_snapshot().and_then(|current| {
+        let mut previous = LAST_CPU_SNAPSHOT.lock().unwrap();
+        let result = previous.and_then(|old| {
+            let total_delta = current.total.saturating_sub(old.total);
+            let busy_delta = current.busy.saturating_sub(old.busy);
+            (total_delta > 0).then(|| (busy_delta as f32 / total_delta as f32 * 100.0).clamp(0.0, 100.0))
+        });
+        *previous = Some(current);
+        result
+    });
+
+    let (client_fps, client_rx_mbps) = if SENDER_RUNNING.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let frames = CLIENT_FRAMES.load(Ordering::Relaxed);
+        let bytes = CLIENT_BYTES_RECEIVED.load(Ordering::Relaxed);
+        let mut previous = LAST_METRICS_SAMPLE.lock().unwrap();
+        let rates = previous.and_then(|old| {
+            let seconds = now.duration_since(old.at).as_secs_f32();
+            (seconds > 0.0).then(|| (
+                frames.saturating_sub(old.frames) as f32 / seconds,
+                bytes.saturating_sub(old.bytes) as f32 * 8.0 / seconds / 1_000_000.0,
+            ))
+        });
+        *previous = Some(MetricsSample { at: now, frames, bytes });
+        rates.map_or((None, None), |(fps, mbps)| (Some(fps), Some(mbps)))
+    } else {
+        *LAST_METRICS_SAMPLE.lock().unwrap() = None;
+        (None, None)
+    };
+
+    SenderStats {
+        client_cpu_percent,
+        client_temperature_c: client_temperature_c(),
+        client_fps,
+        client_rx_mbps,
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+impl FileTime {
+    fn value(&self) -> u64 {
+        (u64::from(self.high) << 32) | u64::from(self.low)
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+}
+
+#[cfg(windows)]
+fn current_cpu_snapshot() -> Option<CpuSnapshot> {
+    let mut idle = FileTime { low: 0, high: 0 };
+    let mut kernel = FileTime { low: 0, high: 0 };
+    let mut user = FileTime { low: 0, high: 0 };
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let total = kernel.value().saturating_add(user.value());
+    Some(CpuSnapshot { busy: total.saturating_sub(idle.value()), total })
+}
+
+#[cfg(target_os = "linux")]
+fn current_cpu_snapshot() -> Option<CpuSnapshot> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = stat.lines().find(|line| line.starts_with("cpu "))?;
+    let values: Vec<u64> = line.split_whitespace().skip(1).filter_map(|value| value.parse().ok()).collect();
+    if values.len() < 4 { return None; }
+    let total = values.iter().copied().sum::<u64>();
+    let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
+    Some(CpuSnapshot { busy: total.saturating_sub(idle), total })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn current_cpu_snapshot() -> Option<CpuSnapshot> { None }
+
+#[cfg(target_os = "linux")]
+fn client_temperature_c() -> Option<f32> {
+    let zones = std::fs::read_dir("/sys/class/thermal").ok()?;
+    zones.filter_map(Result::ok).filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("temp")).ok())
+        .filter_map(|raw| raw.trim().parse::<f32>().ok())
+        .map(|value| if value.abs() > 1000.0 { value / 1000.0 } else { value })
+        .find(|value| (0.0..=150.0).contains(value))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn client_temperature_c() -> Option<f32> { None }
 
 #[tauri::command]
 pub fn sender_is_running() -> bool {
@@ -36,6 +167,17 @@ pub fn sender_is_running() -> bool {
 #[tauri::command]
 pub fn sender_is_stopping() -> bool {
     SENDER_STOPPING.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+pub fn sender_decoder_mode() -> String {
+    match DECODER_MODE.load(Ordering::Acquire) {
+        DECODER_STARTING => "starting",
+        DECODER_HARDWARE => "hardware",
+        DECODER_SOFTWARE => "software",
+        _ => "none",
+    }
+    .to_string()
 }
 
 #[tauri::command]
@@ -181,7 +323,14 @@ pub fn start_sender(
     if SENDER_RUNNING.load(Ordering::Relaxed) || SENDER_STOPPING.load(Ordering::Acquire) {
         return false;
     }
+    DECODER_MODE.store(
+        if source == StreamSource::Rtsp { DECODER_STARTING } else { DECODER_NONE },
+        Ordering::Release,
+    );
     SENDER_RUNNING.store(true, Ordering::Relaxed);
+    CLIENT_FRAMES.store(0, Ordering::Relaxed);
+    CLIENT_BYTES_RECEIVED.store(0, Ordering::Relaxed);
+    *LAST_METRICS_SAMPLE.lock().unwrap() = None;
     set_sender_end_reason("running");
     PREVIEW_FRAME_PENDING.store(0, Ordering::Relaxed);
     PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
@@ -198,6 +347,7 @@ pub fn start_sender(
 #[tauri::command]
 pub fn stop_sender() {
     SENDER_RUNNING.store(false, Ordering::Relaxed);
+    DECODER_MODE.store(DECODER_NONE, Ordering::Release);
     set_sender_end_reason("stop requested by client");
     PREVIEW_FRAME_PENDING.store(0, Ordering::Relaxed);
     PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
@@ -217,6 +367,7 @@ pub fn stop_sender() {
 // --- MJPEG path ---
 
 fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
+    DECODER_MODE.store(DECODER_NONE, Ordering::Release);
     println!("sender: connecting to MJPEG at {url}");
 
     // The MJPEG response is a long-lived stream, so there is deliberately no
@@ -230,6 +381,8 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
         &url,
         || SENDER_RUNNING.load(Ordering::Relaxed),
         |jpeg| {
+            CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
+            CLIENT_BYTES_RECEIVED.fetch_add(jpeg.len() as u64, Ordering::Relaxed);
             if is_cam_running() && is_cam_active() && cam_client_connected() {
                 push_frame(IncomingFrame::Jpeg(jpeg.clone()));
             }
@@ -322,7 +475,7 @@ unsafe fn try_attach_hw(
 
 fn open_rtsp_stream(
     url: &str,
-    use_hw: bool,
+    use_hw: &mut bool,
     hwaccel_type: ffi::AVHWDeviceType,
 ) -> Result<(ff::format::context::Input, usize, ff::decoder::Video), ff::Error> {
     let mut opts = ff::Dictionary::new();
@@ -330,7 +483,7 @@ fn open_rtsp_stream(
     opts.set("rtsp_transport", "tcp");
 
     // FIX 3: 3-second socket timeout (in microseconds) so FFmpeg breaks out on drop
-    opts.set("stimeout", "3000000");
+    opts.set("stimeout", "2000000");
 
     let ictx = ff::format::input_with_dictionary(url, opts)?;
 
@@ -346,10 +499,11 @@ fn open_rtsp_stream(
     let context = ff::codec::context::Context::from_parameters(codec_params)?;
     let mut decoder = context.decoder().video()?;
 
-    if use_hw {
+    if *use_hw {
         let attached = unsafe { try_attach_hw(&mut decoder, &decoder_codec, hwaccel_type) };
         if !attached {
             println!("sender: hw attach failed outright, using software this run");
+            *use_hw = false;
         }
     }
 
@@ -367,15 +521,34 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
     let ui_tx = spawn_ui_encoder(on_frame);
 
     'reconnect: while SENDER_RUNNING.load(Ordering::Relaxed) {
-        let (mut ictx, video_stream_index, mut decoder) =
-            match open_rtsp_stream(&url, use_hw, hwaccel_type) {
-                Ok(v) => v,
-                Err(e) => {
-                    println!("sender: failed to open RTSP stream: {e}");
-                    set_sender_end_reason(format!("RTSP connect failed: {e}"));
-                    break;
+        // The phone starts the RTSP listener asynchronously after an activity
+        // lease arrives. After a full camera release, it can take longer than
+        // a few quick connection attempts to reopen, so keep trying until the
+        // user no longer wants the feed.
+        let (mut ictx, video_stream_index, mut decoder) = loop {
+            if !SENDER_RUNNING.load(Ordering::Acquire) {
+                break 'reconnect;
+            }
+            match open_rtsp_stream(&url, &mut use_hw, hwaccel_type) {
+                Ok(stream) => break stream,
+                Err(error) => {
+                    println!("sender: RTSP open failed; retrying: {error}");
+                    set_sender_end_reason(format!("RTSP connect pending: {error}"));
+                    // Check the stop flag in short intervals so user-initiated
+                    // shutdown stays responsive while retrying.
+                    for _ in 0..10 {
+                        if !SENDER_RUNNING.load(Ordering::Acquire) {
+                            break 'reconnect;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
-            };
+            }
+        };
+        DECODER_MODE.store(
+            if use_hw { DECODER_HARDWARE } else { DECODER_SOFTWARE },
+            Ordering::Release,
+        );
 
         println!(
             "sender: RTSP decode running ({})",
@@ -389,6 +562,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             if stream.index() != video_stream_index {
                 continue;
             }
+            CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
 
             if decoder.send_packet(&packet).is_err() {
                 if use_hw {
@@ -397,6 +571,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     );
                     HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                     use_hw = false;
+                    DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
                     sws_ctx = None;
                     continue 'reconnect;
                 } else {
@@ -407,6 +582,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
 
             let mut decoded_frame = ff::util::frame::Video::empty();
             while decoder.receive_frame(&mut decoded_frame).is_ok() {
+                CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
                 let mut sw_frame = ff::util::frame::Video::empty();
                 let source_frame: &ff::util::frame::Video = if use_hw {
                     let ok = unsafe {
@@ -417,7 +593,12 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                         ) >= 0
                     };
                     if !ok {
-                        continue;
+                        println!("sender: hardware frame transfer failed — falling back to software");
+                        HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
+                        use_hw = false;
+                        DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
+                        sws_ctx = None;
+                        continue 'reconnect;
                     }
                     &sw_frame
                 } else {
@@ -463,8 +644,10 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 }
             }
         }
-
-        break;
+        if SENDER_RUNNING.load(Ordering::Acquire) {
+            set_sender_end_reason("RTSP stream ended; reconnecting");
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 
     if SENDER_RUNNING.load(Ordering::Acquire) {
@@ -473,4 +656,5 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         set_sender_end_reason("stop requested by client");
     }
     SENDER_RUNNING.store(false, Ordering::Relaxed);
+    DECODER_MODE.store(DECODER_NONE, Ordering::Release);
 }

@@ -1,6 +1,8 @@
 package com.soubhagyajit.awa.viewModel
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -11,6 +13,7 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.media.CamcorderProfile
 import android.media.MediaRecorder
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -50,12 +53,14 @@ import com.soubhagyajit.awa.server.VideoStreamServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.SocketException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
@@ -133,6 +138,9 @@ class CameraViewModel : ViewModel() {
     private var analyzerFrames = 0
     private var analyzerBusyNs = 0L
     private var analyzerWindowStart = System.nanoTime()
+    @Volatile private var measuredMjpegFps: Float? = null
+    private var cpuSampleTotal: Long? = null
+    private var cpuSampleBusy: Long? = null
 
     private var mjpegCamera: androidx.camera.core.Camera? = null
     private var rtspCamera: RtspServerCamera2? = null
@@ -367,6 +375,47 @@ class CameraViewModel : ViewModel() {
                 focus_distance = s.focusDistance*1000,
                 stream_quality = s.jpegQuality,
                 has_flash_unit = s.hasFlashUnit,
+            )
+        }
+
+        VideoStreamServer.statsProvider = {
+            val cpuSnapshot = runCatching {
+                val cpuLine = File("/proc/stat").useLines { lines -> lines.firstOrNull() }
+                    ?: throw IllegalStateException("CPU statistics are unavailable")
+                val values = cpuLine.trim().split(Regex("\\s+")).drop(1).map(String::toLong)
+                if (values.size < 4) throw IllegalStateException("CPU statistics are incomplete")
+                val total = values.sum()
+                val idle = values[3] + (values.getOrNull(4) ?: 0L)
+                total to (total - idle)
+            }.getOrNull()
+            val cpuPercent = synchronized(this) {
+                val previousTotal = cpuSampleTotal
+                val previousBusy = cpuSampleBusy
+                cpuSampleTotal = cpuSnapshot?.first
+                cpuSampleBusy = cpuSnapshot?.second
+                if (cpuSnapshot == null || previousTotal == null || previousBusy == null) {
+                    null
+                } else {
+                    val totalDelta = (cpuSnapshot.first - previousTotal).coerceAtLeast(0L)
+                    val busyDelta = (cpuSnapshot.second - previousBusy).coerceAtLeast(0L)
+                    if (totalDelta == 0L) null else
+                        (busyDelta.toDouble() / totalDelta * 100.0).coerceIn(0.0, 100.0).toFloat()
+                }
+            }
+            val batteryTempC = appContext
+                ?.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+                ?.takeIf { it >= 0 }
+                ?.div(10f)
+            val rtspCameraActive = _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null
+            VideoStreamServer.StatsResponse(
+                mobile_cpu_percent = cpuPercent,
+                mobile_battery_temp_c = batteryTempC,
+                mobile_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps
+                    else if (rtspCameraActive) 30f else null,
+                mobile_bandwidth_mbps = if (_streamMode.value == StreamMode.MJPEG)
+                    VideoStreamServer.currentMjpegBandwidthMbps()
+                    else VideoStreamServer.currentRtspBandwidthMbps()
             )
         }
 
@@ -617,11 +666,13 @@ class CameraViewModel : ViewModel() {
         val camera = RtspServerCamera2(ctx, buildConnectChecker(), rtspPort)
         rtspCamera = camera
         val activeRtspClients = mutableSetOf<ServerClient>()
+        val rtspClientBitrates = ConcurrentHashMap<ServerClient, Long>()
         camera.getStreamClient().setClientListener(object : ClientListener {
             override fun onClientConnected(client: ServerClient) {
                 mainHandler.post {
                     if (rtspCamera !== camera) return@post
                     activeRtspClients.add(client)
+                    rtspClientBitrates[client] = 0L
                     cancelRtspIdleStop()
                     rtspWakeRequested = false
                     Log.d("AWA", "RTSP: viewer connected; count=${activeRtspClients.size}")
@@ -633,6 +684,10 @@ class CameraViewModel : ViewModel() {
             override fun onClientDisconnected(client: ServerClient) {
                 mainHandler.post {
                     if (!activeRtspClients.remove(client) || rtspCamera !== camera) return@post
+                    rtspClientBitrates.remove(client)
+                    VideoStreamServer.setRtspBandwidthMbps(
+                        rtspClientBitrates.values.sum() / 1_000_000f
+                    )
                     val noViewersRemain = activeRtspClients.isEmpty()
                     Log.d("AWA", "RTSP: viewer disconnected; count=${activeRtspClients.size}")
                     _isPreviewActive.value = !noViewersRemain
@@ -643,7 +698,13 @@ class CameraViewModel : ViewModel() {
                 }
             }
 
-            override fun onClientNewBitrate(bitrate: Long, client: ServerClient) = Unit
+            override fun onClientNewBitrate(bitrate: Long, client: ServerClient) {
+                // RootEncoder reports this per-client bitrate in bits per second.
+                rtspClientBitrates[client] = bitrate.coerceAtLeast(0L)
+                VideoStreamServer.setRtspBandwidthMbps(
+                    rtspClientBitrates.values.sum() / 1_000_000f
+                )
+            }
         })
 
         val videoOk = try {
@@ -816,6 +877,7 @@ class CameraViewModel : ViewModel() {
     }
 
     private fun stopRtspCamera() {
+        VideoStreamServer.setRtspBandwidthMbps(null)
         rtspStartRunnable?.let { mainHandler.removeCallbacks(it) }
         rtspStartRunnable = null
         cancelRtspIdleStop()
@@ -932,6 +994,8 @@ class CameraViewModel : ViewModel() {
                             analyzerBusyNs += nowNs - frameStart
                             if (nowNs - analyzerWindowStart >= 2_000_000_000L) {
                                 val secs = (nowNs - analyzerWindowStart) / 1e9
+                                measuredMjpegFps = (analyzerFrames / secs).toFloat()
+                                VideoStreamServer.setMobileFps(measuredMjpegFps)
                                 Log.d(
                                     "AWA",
                                     "Analyzer in: ${"%.1f".format(analyzerFrames / secs)} fps, " +

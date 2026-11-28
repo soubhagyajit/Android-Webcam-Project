@@ -14,6 +14,8 @@ steps.md
 electron-app-old-arch/
 App-old
 /APP/
+.idea
+vcpkg_installed
 .vs
 .vscode
 .gitignore

@@ -2,6 +2,7 @@
 mod adb;
 mod diagnostics;
 mod discovery;
+mod flip;
 mod installer;
 mod mjpeg;
 mod sender;
@@ -32,6 +33,7 @@ pub fn run() {
             discovery::scan_subnet,
             discovery::discover_devices,
             discovery::cancel_device_scan,
+            flip::set_flip,
             adb::adb_get_devices,
             adb::adb_connect_device,
             vc::init_cam,
@@ -42,7 +44,9 @@ pub fn run() {
             sender::stop_sender,
             sender::sender_is_running,
             sender::sender_is_stopping,
+            sender::sender_decoder_mode,
             sender::sender_last_end_reason,
+            sender::sender_stats,
             sender::refresh_preview_channel,
             sender::set_preview_enabled,
             sender::preview_frame_ack

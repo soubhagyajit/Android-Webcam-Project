@@ -1,6 +1,7 @@
 {
   "name": "tauri-client",
   "private": true,
+  "packageManager": "yarn@1.22.22",
   "version": "1.0.7+1",
   "type": "module",
   "scripts": {

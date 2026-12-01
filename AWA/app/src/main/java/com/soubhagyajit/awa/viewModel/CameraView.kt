@@ -62,6 +62,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 private const val RTSP_CAMERA_RESTART_DELAY_MS = 1_000L
@@ -172,6 +173,8 @@ class CameraViewModel : ViewModel() {
 
     private val _wirelessDiscoveryEnabled = mutableStateOf(true)
     val wirelessDiscoveryEnabled: State<Boolean> = _wirelessDiscoveryEnabled
+    private val _statisticsEnabled = mutableStateOf(true)
+    val statisticsEnabled: State<Boolean> = _statisticsEnabled
 
     // Galaxy J6 (SM-J600*) delivers 1080p squeezed from the 4:3 sensor, so start with 16:9 / 4:3.
     // Adjustable at runtime from the settings panel.
@@ -379,6 +382,9 @@ class CameraViewModel : ViewModel() {
         }
 
         VideoStreamServer.statsProvider = {
+            if (!_statisticsEnabled.value) {
+                VideoStreamServer.StatsResponse(null, null, null, null, null, null)
+            } else {
             val cpuSnapshot = runCatching {
                 val cpuLine = File("/proc/stat").useLines { lines -> lines.firstOrNull() }
                     ?: throw IllegalStateException("CPU statistics are unavailable")
@@ -402,21 +408,32 @@ class CameraViewModel : ViewModel() {
                         (busyDelta.toDouble() / totalDelta * 100.0).coerceIn(0.0, 100.0).toFloat()
                 }
             }
-            val batteryTempC = appContext
+            val batteryInfo = appContext
                 ?.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val batteryTempC = batteryInfo
                 ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
                 ?.takeIf { it >= 0 }
                 ?.div(10f)
+            val batteryLevel = batteryInfo?.let { intent ->
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level >= 0 && scale > 0) (level * 100f / scale).toInt().coerceIn(0, 100) else null
+            }
+            val batteryStatus = batteryInfo?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val isCharging = batteryStatus?.let { it == BatteryManager.BATTERY_STATUS_CHARGING }
             val rtspCameraActive = _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null
             VideoStreamServer.StatsResponse(
                 mobile_cpu_percent = cpuPercent,
                 mobile_battery_temp_c = batteryTempC,
+                mobile_battery_level_percent = batteryLevel,
+                mobile_is_charging = isCharging,
                 mobile_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps
                     else if (rtspCameraActive) 30f else null,
                 mobile_bandwidth_mbps = if (_streamMode.value == StreamMode.MJPEG)
                     VideoStreamServer.currentMjpegBandwidthMbps()
                     else VideoStreamServer.currentRtspBandwidthMbps()
             )
+            }
         }
 
         // 4. Remote Control Settings Callback
@@ -486,6 +503,7 @@ class CameraViewModel : ViewModel() {
         VideoStreamServer.start(8080)
         val preferences = context.applicationContext.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
         _wirelessDiscoveryEnabled.value = preferences.getBoolean("wireless_discovery_enabled", true)
+        _statisticsEnabled.value = preferences.getBoolean("statistics_enabled", true)
         if (_wirelessDiscoveryEnabled.value) {
             AwaDiscovery.register(context.applicationContext, 8080, _streamMode.value.name)
         }
@@ -500,6 +518,12 @@ class CameraViewModel : ViewModel() {
         } else {
             AwaDiscovery.unregister()
         }
+    }
+
+    fun setStatisticsEnabled(enabled: Boolean) {
+        _statisticsEnabled.value = enabled
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("statistics_enabled", enabled)?.apply()
     }
 
     // --- Unified start/stop ---
@@ -719,18 +743,22 @@ class CameraViewModel : ViewModel() {
         if (videoOk) {
             val flashAvailable = camera.cameraCharacteristics
                 .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
-            _settings.value = _settings.value.copy(hasFlashUnit = flashAvailable)
-
-            // Refresh zoom range for the RTSP camera and re-apply stored zoom
+            val minExposure = runCatching { camera.minExposure }.getOrDefault(0)
+            val maxExposure = runCatching { camera.maxExposure }.getOrDefault(0)
+            val currentExposure = _settings.value.exposureIndex.coerceIn(minExposure, maxExposure)
+            _settings.value = _settings.value.copy(
+                hasFlashUnit = flashAvailable,
+                exposureRange = minExposure..maxExposure,
+                exposureIndex = currentExposure
+            )
+            // Refresh the RTSP camera's supported zoom/exposure ranges now.
+            // RootEncoder creates its Camera2 capture request asynchronously in
+            // startStream(), so applying controls here would be ignored.
             val zoomRange = runCatching { camera.getZoomRange() }.getOrNull()
             val maxZoom = zoomRange?.upper ?: _settings.value.zoomMax
             val minZoom = zoomRange?.lower ?: _settings.value.zoomMin
             val currentZoom = _settings.value.zoom.coerceIn(minZoom, maxZoom)
             _settings.value = _settings.value.copy(zoomMin = minZoom, zoomMax = maxZoom, zoom = currentZoom)
-            if (currentZoom != 1f) {
-                runCatching { camera.setZoom(currentZoom) }
-                    .onFailure { Log.e("AWA", "RTSP zoom reapply failed", it) }
-            }
 
             openGlView?.let { view ->
                 try {
@@ -741,6 +769,16 @@ class CameraViewModel : ViewModel() {
                 }
             }
             try {
+                val controlsRestored = AtomicBoolean(false)
+                camera.setFpsListener {
+                    if (controlsRestored.compareAndSet(false, true)) {
+                        mainHandler.post {
+                            if (rtspCamera === camera) {
+                                restoreRtspCameraControls(camera)
+                            }
+                        }
+                    }
+                }
                 camera.startStream()
                 rtspWakeRequested = false
                 Log.d("AWA", "RTSP server started on port $rtspPort")
@@ -765,6 +803,46 @@ class CameraViewModel : ViewModel() {
             rtspWakeRequested = false
             startRtspWakeListener()
         }
+    }
+
+    /** Apply saved controls after RootEncoder has produced its first camera frame. */
+    private fun restoreRtspCameraControls(camera: RtspServerCamera2) {
+        if (rtspCamera !== camera) return
+
+        val settings = _settings.value
+        val exposure = settings.exposureIndex.coerceIn(
+            camera.minExposure,
+            camera.maxExposure
+        )
+        camera.exposure = exposure
+
+        val zoomRange = runCatching { camera.getZoomRange() }.getOrNull()
+        val minZoom = zoomRange?.lower ?: settings.zoomMin
+        val maxZoom = zoomRange?.upper ?: settings.zoomMax
+        val zoom = settings.zoom.coerceIn(minZoom, maxZoom)
+        _settings.value = settings.copy(
+            exposureIndex = exposure,
+            zoomMin = minZoom,
+            zoomMax = maxZoom,
+            zoom = zoom
+        )
+        runCatching { camera.setZoom(zoom) }
+            .onFailure { Log.e("AWA", "RTSP zoom restore failed", it) }
+
+        if (settings.focusMode == FocusMode.MANUAL) {
+            applyManualFocus(settings.focusDistance)
+        } else {
+            val restored = runCatching { camera.enableAutoFocus() }
+                .getOrElse {
+                    Log.e("AWA", "RTSP autofocus restore failed", it)
+                    false
+                }
+            if (!restored) Log.w("AWA", "RTSP autofocus restore was not accepted")
+        }
+        Log.d(
+            "AWA",
+            "RTSP controls restored after first frame: exposure=$exposure, zoom=$zoom, focus=${settings.focusMode}"
+        )
     }
 
     private fun startRtspWakeListener() {
@@ -1017,11 +1095,20 @@ class CameraViewModel : ViewModel() {
                 "Requested ${activeRes.label} | preview=${previewUseCase.resolutionInfo?.resolution} " +
                         "analysis=${imageAnalysis.resolutionInfo?.resolution}"
             )
-            camera.cameraInfo.exposureState.let { exposureState ->
-                _settings.value = _settings.value.copy(
-                    exposureRange = exposureState.exposureCompensationRange.lower..exposureState.exposureCompensationRange.upper,
-                    exposureIndex = exposureState.exposureCompensationIndex
-                )
+            val exposureState = camera.cameraInfo.exposureState
+            val exposureRange = exposureState.exposureCompensationRange.lower..
+                exposureState.exposureCompensationRange.upper
+            val settingsToRestore = _settings.value
+            val exposureToRestore = settingsToRestore.exposureIndex.coerceIn(
+                exposureRange.first,
+                exposureRange.last
+            )
+            _settings.value = settingsToRestore.copy(
+                exposureRange = exposureRange,
+                exposureIndex = exposureToRestore
+            )
+            if (exposureToRestore != exposureState.exposureCompensationIndex) {
+                camera.cameraControl.setExposureCompensationIndex(exposureToRestore)
             }
             _settings.value = _settings.value.copy(
                 hasFlashUnit = camera.cameraInfo.hasFlashUnit()  // add this field to CameraSettings
@@ -1031,11 +1118,16 @@ class CameraViewModel : ViewModel() {
             val zoomState = camera.cameraInfo.zoomState.value
             val maxZoom = zoomState?.maxZoomRatio ?: _settings.value.zoomMax
             val minZoom = zoomState?.minZoomRatio ?: _settings.value.zoomMin
-            val currentZoom = s.zoom.coerceIn(minZoom, maxZoom)
+            val currentZoom = _settings.value.zoom.coerceIn(minZoom, maxZoom)
             _settings.value = _settings.value.copy(zoomMin = minZoom, zoomMax = maxZoom, zoom = currentZoom)
             if (currentZoom != 1f) {
                 runCatching { camera.cameraControl.setZoomRatio(currentZoom) }
                     .onFailure { Log.e("AWA", "MJPEG zoom reapply failed", it) }
+            }
+            if (_settings.value.focusMode == FocusMode.MANUAL) {
+                applyManualFocus(_settings.value.focusDistance)
+            } else {
+                cancelFocusAndMetering()
             }
         }, ContextCompat.getMainExecutor(ctx))
     }
@@ -1400,12 +1492,14 @@ class CameraViewModel : ViewModel() {
     }
 
     fun setExposure(index: Int) {
+        val range = _settings.value.exposureRange
+        val clampedIndex = index.coerceIn(range.first, range.last)
         if (_streamMode.value == StreamMode.MJPEG) {
-            mjpegCamera?.cameraControl?.setExposureCompensationIndex(index)
+            mjpegCamera?.cameraControl?.setExposureCompensationIndex(clampedIndex)
         } else {
-            rtspCamera?.exposure = index
+            rtspCamera?.exposure = clampedIndex
         }
-        _settings.value = _settings.value.copy(exposureIndex = index)
+        _settings.value = _settings.value.copy(exposureIndex = clampedIndex)
     }
 
     override fun onCleared() {

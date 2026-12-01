@@ -428,11 +428,19 @@ unsafe extern "C" fn get_hw_format(
     ffi::AVPixelFormat::AV_PIX_FMT_NONE
 }
 
+fn hwaccel_name(hwaccel_type: ffi::AVHWDeviceType) -> &'static str {
+    match hwaccel_type {
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA => "NVIDIA NVDEC/CUDA",
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => "D3D11VA",
+        _ => "hardware",
+    }
+}
+
 unsafe fn try_attach_hw(
     decoder: &mut ff::decoder::Video,
     decoder_codec: &ff::Codec,
     hwaccel_type: ffi::AVHWDeviceType,
-) -> bool {
+) -> Result<(), String> {
     let mut i = 0;
     let mut matched_fmt: Option<ffi::AVPixelFormat> = None;
     loop {
@@ -451,7 +459,10 @@ unsafe fn try_attach_hw(
     }
 
     let Some(fmt) = matched_fmt else {
-        return false;
+        return Err(format!(
+            "{} is not available for this decoder",
+            hwaccel_name(hwaccel_type)
+        ));
     };
 
     let mut hw_device_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
@@ -463,21 +474,40 @@ unsafe fn try_attach_hw(
         0,
     );
     if ret < 0 {
-        return false;
+        return Err(format!(
+            "{} device initialization failed (FFmpeg error {ret})",
+            hwaccel_name(hwaccel_type)
+        ));
+    }
+
+    let hw_device_ref = ffi::av_buffer_ref(hw_device_ctx);
+    ffi::av_buffer_unref(&mut hw_device_ctx);
+    if hw_device_ref.is_null() {
+        return Err(format!(
+            "{} device reference creation failed",
+            hwaccel_name(hwaccel_type)
+        ));
     }
 
     HW_PIX_FMT = fmt;
     let ctx_ptr = decoder.as_mut_ptr();
-    (*ctx_ptr).hw_device_ctx = ffi::av_buffer_ref(hw_device_ctx);
+    (*ctx_ptr).hw_device_ctx = hw_device_ref;
     (*ctx_ptr).get_format = Some(get_hw_format);
-    true
+    Ok(())
 }
 
 fn open_rtsp_stream(
     url: &str,
     use_hw: &mut bool,
-    hwaccel_type: ffi::AVHWDeviceType,
-) -> Result<(ff::format::context::Input, usize, ff::decoder::Video), ff::Error> {
+) -> Result<
+    (
+        ff::format::context::Input,
+        usize,
+        ff::decoder::Video,
+        Option<ffi::AVHWDeviceType>,
+    ),
+    ff::Error,
+> {
     let mut opts = ff::Dictionary::new();
 
     opts.set("rtsp_transport", "tcp");
@@ -499,21 +529,33 @@ fn open_rtsp_stream(
     let context = ff::codec::context::Context::from_parameters(codec_params)?;
     let mut decoder = context.decoder().video()?;
 
+    let mut active_hwaccel = None;
     if *use_hw {
-        let attached = unsafe { try_attach_hw(&mut decoder, &decoder_codec, hwaccel_type) };
-        if !attached {
-            println!("sender: hw attach failed outright, using software this run");
+        // Prefer NVIDIA's dedicated decoder where FFmpeg was built with nvcodec.
+        // Keep D3D11VA as a fallback for other GPUs and builds without NVDEC.
+        for hwaccel_type in [
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+        ] {
+            match unsafe { try_attach_hw(&mut decoder, &decoder_codec, hwaccel_type) } {
+                Ok(()) => {
+                    active_hwaccel = Some(hwaccel_type);
+                    break;
+                }
+                Err(reason) => println!("sender: {reason}"),
+            }
+        }
+        if active_hwaccel.is_none() {
+            println!("sender: no supported hardware decoder found; using software this run");
             *use_hw = false;
         }
     }
 
-    Ok((ictx, video_stream_index, decoder))
+    Ok((ictx, video_stream_index, decoder, active_hwaccel))
 }
 
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
     ff::init().expect("ffmpeg init failed");
-    let hwaccel_type = ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
-
     let mut use_hw = HW_DECODE_ENABLED.load(Ordering::Relaxed)
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
@@ -525,11 +567,11 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         // lease arrives. After a full camera release, it can take longer than
         // a few quick connection attempts to reopen, so keep trying until the
         // user no longer wants the feed.
-        let (mut ictx, video_stream_index, mut decoder) = loop {
+        let (mut ictx, video_stream_index, mut decoder, active_hwaccel) = loop {
             if !SENDER_RUNNING.load(Ordering::Acquire) {
                 break 'reconnect;
             }
-            match open_rtsp_stream(&url, &mut use_hw, hwaccel_type) {
+            match open_rtsp_stream(&url, &mut use_hw) {
                 Ok(stream) => break stream,
                 Err(error) => {
                     println!("sender: RTSP open failed; retrying: {error}");
@@ -552,7 +594,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
 
         println!(
             "sender: RTSP decode running ({})",
-            if use_hw { "hardware" } else { "software" }
+            active_hwaccel.map(hwaccel_name).unwrap_or("software")
         );
 
         for (stream, packet) in ictx.packets() {
@@ -564,10 +606,11 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             }
             CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
 
-            if decoder.send_packet(&packet).is_err() {
+            if let Err(error) = decoder.send_packet(&packet) {
                 if use_hw {
                     println!(
-                        "sender: hardware decode rejected this stream — falling back to software"
+                        "sender: {} rejected a video packet ({error}); falling back to software",
+                        active_hwaccel.map(hwaccel_name).unwrap_or("hardware")
                     );
                     HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                     use_hw = false;
@@ -585,15 +628,18 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
                 let mut sw_frame = ff::util::frame::Video::empty();
                 let source_frame: &ff::util::frame::Video = if use_hw {
-                    let ok = unsafe {
+                    let transfer_result = unsafe {
                         ffi::av_hwframe_transfer_data(
                             sw_frame.as_mut_ptr(),
                             decoded_frame.as_ptr(),
                             0,
-                        ) >= 0
+                        )
                     };
-                    if !ok {
-                        println!("sender: hardware frame transfer failed — falling back to software");
+                    if transfer_result < 0 {
+                        println!(
+                            "sender: {} frame transfer failed (FFmpeg error {transfer_result}) — falling back to software",
+                            active_hwaccel.map(hwaccel_name).unwrap_or("hardware"),
+                        );
                         HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                         use_hw = false;
                         DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);

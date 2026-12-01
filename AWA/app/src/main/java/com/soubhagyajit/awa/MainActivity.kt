@@ -103,18 +103,36 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.hide(WindowInsetsCompat.Type.statusBars())
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-
         enableEdgeToEdge()
+        hideStatusBar()
         setContent {
             AWATheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     CameraScreen()
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideStatusBar()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // Dialogs and popups can temporarily take window focus. Reapply
+            // immersive status-bar hiding when this activity becomes active again.
+            window.decorView.post { hideStatusBar() }
+        }
+    }
+
+    private fun hideStatusBar() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.statusBars())
+            systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
     }
 }
@@ -462,6 +480,7 @@ fun SettingsPanel(
     var sliderPosition by remember { mutableFloatStateOf(quality.toFloat()) }
     val streamMode by camView.streamMode
     val discoveryEnabled by camView.wirelessDiscoveryEnabled
+    val statisticsEnabled by camView.statisticsEnabled
     val scrollState = rememberScrollState()
     val context = LocalContext.current
 
@@ -530,6 +549,20 @@ fun SettingsPanel(
                             )
                             Spacer(modifier = Modifier.height(16.dp))
                         }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Enable Statistics", color = Color.White)
+                                Text("Allow phone stats to be sent to the client", color = Color.LightGray, fontSize = 12.sp)
+                            }
+                            Switch(checked = statisticsEnabled, onCheckedChange = camView::setStatisticsEnabled)
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),

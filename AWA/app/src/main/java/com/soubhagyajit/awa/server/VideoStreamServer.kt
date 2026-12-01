@@ -39,6 +39,8 @@ object VideoStreamServer {
     data class StatsResponse(
         val mobile_cpu_percent: Float?,
         val mobile_battery_temp_c: Float?,
+        val mobile_battery_level_percent: Int?,
+        val mobile_is_charging: Boolean?,
         val mobile_fps: Float?,
         val mobile_bandwidth_mbps: Float?
     )
@@ -200,7 +202,7 @@ object VideoStreamServer {
                 }
 
                 get("/stats") {
-                    call.respond(statsProvider?.invoke() ?: StatsResponse(null, null, null, null))
+                    call.respond(statsProvider?.invoke() ?: StatsResponse(null, null, null, null, null, null))
                 }
 
                 get("/features") {

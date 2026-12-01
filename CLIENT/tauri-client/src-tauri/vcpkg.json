@@ -13,6 +13,11 @@
         "swresample",
         "swscale"
       ]
+    },
+    {
+      "name": "ffmpeg",
+      "features": ["nvcodec"],
+      "platform": "windows"
     }
   ],
   "overrides": [

@@ -1,5 +1,6 @@
 // sender.rs — middleman between the phone stream and vc.rs / UI preview.
 
+use crate::audio::{self, AudioPlayer};
 use crate::mjpeg::{self, MjpegEnd};
 use crate::vc::{cam_client_connected, is_cam_active, is_cam_running, push_frame, IncomingFrame};
 use ffmpeg_next as ff;
@@ -441,73 +442,83 @@ unsafe fn try_attach_hw(
     decoder_codec: &ff::Codec,
     hwaccel_type: ffi::AVHWDeviceType,
 ) -> Result<(), String> {
-    let mut i = 0;
-    let mut matched_fmt: Option<ffi::AVPixelFormat> = None;
-    loop {
-        let config = ffi::avcodec_get_hw_config(decoder_codec.as_ptr(), i);
-        if config.is_null() {
-            break;
+    unsafe {
+        let mut i = 0;
+        let mut matched_fmt: Option<ffi::AVPixelFormat> = None;
+        loop {
+            let config = ffi::avcodec_get_hw_config(decoder_codec.as_ptr(), i);
+            if config.is_null() {
+                break;
+            }
+            let cfg = *config;
+            if (cfg.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) != 0
+                && cfg.device_type == hwaccel_type
+            {
+                matched_fmt = Some(cfg.pix_fmt);
+                break;
+            }
+            i += 1;
         }
-        let cfg = *config;
-        if (cfg.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) != 0
-            && cfg.device_type == hwaccel_type
-        {
-            matched_fmt = Some(cfg.pix_fmt);
-            break;
+
+        let Some(fmt) = matched_fmt else {
+            return Err(format!(
+                "{} is not available for this decoder",
+                hwaccel_name(hwaccel_type)
+            ));
+        };
+
+        let mut hw_device_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
+        let ret = ffi::av_hwdevice_ctx_create(
+            &mut hw_device_ctx,
+            hwaccel_type,
+            ptr::null(),
+            ptr::null_mut(),
+            0,
+        );
+        if ret < 0 {
+            return Err(format!(
+                "{} device initialization failed (FFmpeg error {ret})",
+                hwaccel_name(hwaccel_type)
+            ));
         }
-        i += 1;
+
+        let hw_device_ref = ffi::av_buffer_ref(hw_device_ctx);
+        ffi::av_buffer_unref(&mut hw_device_ctx);
+        if hw_device_ref.is_null() {
+            return Err(format!(
+                "{} device reference creation failed",
+                hwaccel_name(hwaccel_type)
+            ));
+        }
+
+        HW_PIX_FMT = fmt;
+        let ctx_ptr = decoder.as_mut_ptr();
+        (*ctx_ptr).hw_device_ctx = hw_device_ref;
+        (*ctx_ptr).get_format = Some(get_hw_format);
+        Ok(())
     }
-
-    let Some(fmt) = matched_fmt else {
-        return Err(format!(
-            "{} is not available for this decoder",
-            hwaccel_name(hwaccel_type)
-        ));
-    };
-
-    let mut hw_device_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
-    let ret = ffi::av_hwdevice_ctx_create(
-        &mut hw_device_ctx,
-        hwaccel_type,
-        ptr::null(),
-        ptr::null_mut(),
-        0,
-    );
-    if ret < 0 {
-        return Err(format!(
-            "{} device initialization failed (FFmpeg error {ret})",
-            hwaccel_name(hwaccel_type)
-        ));
-    }
-
-    let hw_device_ref = ffi::av_buffer_ref(hw_device_ctx);
-    ffi::av_buffer_unref(&mut hw_device_ctx);
-    if hw_device_ref.is_null() {
-        return Err(format!(
-            "{} device reference creation failed",
-            hwaccel_name(hwaccel_type)
-        ));
-    }
-
-    HW_PIX_FMT = fmt;
-    let ctx_ptr = decoder.as_mut_ptr();
-    (*ctx_ptr).hw_device_ctx = hw_device_ref;
-    (*ctx_ptr).get_format = Some(get_hw_format);
-    Ok(())
 }
 
-fn open_rtsp_stream(
-    url: &str,
-    use_hw: &mut bool,
-) -> Result<
-    (
-        ff::format::context::Input,
-        usize,
-        ff::decoder::Video,
-        Option<ffi::AVHWDeviceType>,
-    ),
-    ff::Error,
-> {
+struct OpenedRtsp {
+    ictx: ff::format::context::Input,
+    video_stream_index: usize,
+    video_time_base: ff::Rational,
+    decoder: ff::decoder::Video,
+    active_hwaccel: Option<ffi::AVHWDeviceType>,
+    audio_stream_index: Option<usize>,
+    audio_time_base: Option<ff::Rational>,
+    audio_decoder: Option<ff::decoder::Audio>,
+}
+
+fn pts_to_seconds(pts: Option<i64>, tb: ff::Rational) -> Option<f64> {
+    let p = pts?;
+    if p == ffi::AV_NOPTS_VALUE || tb.denominator() == 0 {
+        return None;
+    }
+    Some(p as f64 * tb.numerator() as f64 / tb.denominator() as f64)
+}
+
+fn open_rtsp_stream(url: &str, use_hw: &mut bool) -> Result<OpenedRtsp, ff::Error> {
     let mut opts = ff::Dictionary::new();
 
     opts.set("rtsp_transport", "tcp");
@@ -522,6 +533,7 @@ fn open_rtsp_stream(
         .best(ff::media::Type::Video)
         .expect("no video stream in RTSP source");
     let video_stream_index = video_stream.index();
+    let video_time_base = video_stream.time_base();
     let codec_params = video_stream.parameters();
 
     let decoder_codec = ff::decoder::find(codec_params.id()).expect("no H.264 decoder available");
@@ -551,7 +563,44 @@ fn open_rtsp_stream(
         }
     }
 
-    Ok((ictx, video_stream_index, decoder, active_hwaccel))
+    // Optional AAC audio track — failure to open audio never blocks video.
+    let mut audio_stream_index = None;
+    let mut audio_time_base = None;
+    let mut audio_decoder = None;
+    if let Some(audio_stream) = ictx.streams().best(ff::media::Type::Audio) {
+        let a_idx = audio_stream.index();
+        let a_tb = audio_stream.time_base();
+        match ff::codec::context::Context::from_parameters(audio_stream.parameters())
+            .and_then(|c| c.decoder().audio())
+        {
+            Ok(adec) => {
+                println!(
+                    "sender: RTSP audio track found (stream #{a_idx}, {} Hz, {} ch)",
+                    adec.rate(),
+                    adec.channels()
+                );
+                audio_stream_index = Some(a_idx);
+                audio_time_base = Some(a_tb);
+                audio_decoder = Some(adec);
+            }
+            Err(err) => {
+                println!("sender: RTSP audio decoder open failed (continuing video-only): {err}");
+            }
+        }
+    } else {
+        println!("sender: RTSP stream has no audio track (video-only)");
+    }
+
+    Ok(OpenedRtsp {
+        ictx,
+        video_stream_index,
+        video_time_base,
+        decoder,
+        active_hwaccel,
+        audio_stream_index,
+        audio_time_base,
+        audio_decoder,
+    })
 }
 
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
@@ -567,7 +616,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         // lease arrives. After a full camera release, it can take longer than
         // a few quick connection attempts to reopen, so keep trying until the
         // user no longer wants the feed.
-        let (mut ictx, video_stream_index, mut decoder, active_hwaccel) = loop {
+        let mut opened = loop {
             if !SENDER_RUNNING.load(Ordering::Acquire) {
                 break 'reconnect;
             }
@@ -594,23 +643,155 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
 
         println!(
             "sender: RTSP decode running ({})",
-            active_hwaccel.map(hwaccel_name).unwrap_or("software")
+            opened.active_hwaccel.map(hwaccel_name).unwrap_or("software")
         );
 
-        for (stream, packet) in ictx.packets() {
+        // Audio playback state is scoped to this RTSP connection so any
+        // disconnect or reconnect cleanly tears down and resets the WASAPI stream.
+        let mut audio_player: Option<AudioPlayer> = None;
+        let mut swr_ctx: Option<ff::software::resampling::Context> = None;
+        let mut swr_in_spec: Option<(ff::format::Sample, ff::ChannelLayout, u32)> = None;
+        let mut pcm_scratch: Vec<f32> = Vec::new();
+        let mut latest_video_pts: Option<(f64, Instant)> = None;
+        let mut last_audio_open_fail: Option<Instant> = None;
+
+        for (stream, packet) in opened.ictx.packets() {
             if !SENDER_RUNNING.load(Ordering::Relaxed) {
                 break 'reconnect;
             }
-            if stream.index() != video_stream_index {
+            let pkt_stream_index = stream.index();
+
+            // --- Audio packet path ---
+            if opened.audio_stream_index == Some(pkt_stream_index) {
+                CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
+
+                if !audio::is_audio_enabled() {
+                    if audio_player.is_some() {
+                        audio_player = None;
+                        swr_ctx = None;
+                        swr_in_spec = None;
+                    }
+                    continue;
+                }
+
+                // Hot-swap WASAPI device if the user changed selection mid-stream.
+                let cur_gen = audio::device_generation();
+                if audio_player
+                    .as_ref()
+                    .is_some_and(|p| p.generation() != cur_gen)
+                {
+                    audio_player = None;
+                    swr_ctx = None;
+                    swr_in_spec = None;
+                    last_audio_open_fail = None;
+                }
+
+                if audio_player.is_none() {
+                    let retry_ok = last_audio_open_fail
+                        .map_or(true, |at| at.elapsed() >= Duration::from_secs(2));
+                    if retry_ok {
+                        match AudioPlayer::open() {
+                            Ok(player) => {
+                                audio_player = Some(player);
+                                last_audio_open_fail = None;
+                            }
+                            Err(err) => {
+                                eprintln!("sender: audio output open failed: {err}");
+                                last_audio_open_fail = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+
+                if let (Some(adec), Some(player), Some(a_tb)) = (
+                    opened.audio_decoder.as_mut(),
+                    audio_player.as_mut(),
+                    opened.audio_time_base,
+                ) {
+                    if adec.send_packet(&packet).is_ok() {
+                        let mut decoded_audio = ff::util::frame::Audio::empty();
+                        while adec.receive_frame(&mut decoded_audio).is_ok() {
+                            let in_fmt = decoded_audio.format();
+                            let in_rate = decoded_audio.rate();
+                            let in_layout = if decoded_audio.channel_layout().is_empty() {
+                                ff::ChannelLayout::default(decoded_audio.channels() as i32)
+                            } else {
+                                decoded_audio.channel_layout()
+                            };
+                            let spec = (in_fmt, in_layout, in_rate);
+
+                            if swr_ctx.is_none() || swr_in_spec != Some(spec) {
+                                let out_layout =
+                                    ff::ChannelLayout::default(player.channels() as i32);
+                                match ff::software::resampling::Context::get(
+                                    in_fmt,
+                                    in_layout,
+                                    in_rate,
+                                    ff::format::Sample::F32(ff::format::sample::Type::Packed),
+                                    out_layout,
+                                    player.sample_rate(),
+                                ) {
+                                    Ok(ctx) => {
+                                        swr_ctx = Some(ctx);
+                                        swr_in_spec = Some(spec);
+                                    }
+                                    Err(err) => {
+                                        eprintln!("sender: failed to build swresample context: {err}");
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            let mut resampled = ff::util::frame::Audio::empty();
+                            if swr_ctx
+                                .as_mut()
+                                .unwrap()
+                                .run(&decoded_audio, &mut resampled)
+                                .is_ok()
+                            {
+                                let sample_count = resampled.samples() * player.channels();
+                                let byte_len = sample_count * std::mem::size_of::<f32>();
+                                let raw = resampled.data(0);
+                                if raw.len() >= byte_len {
+                                    pcm_scratch.clear();
+                                    pcm_scratch.reserve(sample_count);
+                                    for chunk in raw[..byte_len].chunks_exact(4) {
+                                        pcm_scratch.push(f32::from_ne_bytes([
+                                            chunk[0], chunk[1], chunk[2], chunk[3],
+                                        ]));
+                                    }
+
+                                    let audio_pts_sec = pts_to_seconds(
+                                        decoded_audio.pts().or_else(|| packet.pts()),
+                                        a_tb,
+                                    );
+                                    let av_delta_ms = match (audio_pts_sec, latest_video_pts) {
+                                        (Some(a_sec), Some((v_sec, v_at))) => {
+                                            let est_v = v_sec + v_at.elapsed().as_secs_f64();
+                                            Some(((a_sec - est_v) * 1000.0) as f32)
+                                        }
+                                        _ => None,
+                                    };
+                                    player.push_samples(&pcm_scratch, av_delta_ms);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // --- Video packet path ---
+            if pkt_stream_index != opened.video_stream_index {
                 continue;
             }
             CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
 
-            if let Err(error) = decoder.send_packet(&packet) {
+            if let Err(error) = opened.decoder.send_packet(&packet) {
                 if use_hw {
                     println!(
                         "sender: {} rejected a video packet ({error}); falling back to software",
-                        active_hwaccel.map(hwaccel_name).unwrap_or("hardware")
+                        opened.active_hwaccel.map(hwaccel_name).unwrap_or("hardware")
                     );
                     HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                     use_hw = false;
@@ -624,8 +805,14 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             }
 
             let mut decoded_frame = ff::util::frame::Video::empty();
-            while decoder.receive_frame(&mut decoded_frame).is_ok() {
+            while opened.decoder.receive_frame(&mut decoded_frame).is_ok() {
                 CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
+                if let Some(v_sec) = pts_to_seconds(
+                    decoded_frame.pts().or_else(|| packet.pts()),
+                    opened.video_time_base,
+                ) {
+                    latest_video_pts = Some((v_sec, Instant::now()));
+                }
                 let mut sw_frame = ff::util::frame::Video::empty();
                 let source_frame: &ff::util::frame::Video = if use_hw {
                     let transfer_result = unsafe {
@@ -638,7 +825,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     if transfer_result < 0 {
                         println!(
                             "sender: {} frame transfer failed (FFmpeg error {transfer_result}) — falling back to software",
-                            active_hwaccel.map(hwaccel_name).unwrap_or("hardware"),
+                            opened.active_hwaccel.map(hwaccel_name).unwrap_or("hardware"),
                         );
                         HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                         use_hw = false;
@@ -690,12 +877,14 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 }
             }
         }
+        drop(audio_player);
         if SENDER_RUNNING.load(Ordering::Acquire) {
             set_sender_end_reason("RTSP stream ended; reconnecting");
             thread::sleep(Duration::from_millis(250));
         }
     }
 
+    audio::clear_stats();
     if SENDER_RUNNING.load(Ordering::Acquire) {
         set_sender_end_reason("RTSP stream ended unexpectedly");
     } else {

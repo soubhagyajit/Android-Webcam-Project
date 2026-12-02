@@ -195,6 +195,18 @@ AWC creates a virtual webcam device that can be selected in applications such as
 
 The virtual webcam should appear automatically in supported video applications.
 
+### Microphone Audio in OBS Studio (Virtual Audio Cable)
+
+When streaming in **H.264 (RTSP)** mode, AWA streams your phone's microphone alongside the video over the same USB or Wi-Fi connection (no physical audio cable required). To route the phone's microphone into OBS Studio:
+
+1. Install a virtual audio cable on Windows such as [VB-Cable](https://vb-audio.com/Cable/) (or Virtual Audio Cable).
+2. In **AWC**, enable **Audio Output (RTSP)** and select **`CABLE Input (VB-Audio Virtual Cable)`** (or `Line 1 (Virtual Audio Cable)`) in the **Output Device** dropdown.
+3. In **OBS Studio**, add an **Audio Input Capture** source and select **`CABLE Output (VB-Audio Virtual Cable)`** (or `Line 1`).
+4. Use AWC's **A/V Sync Offset** slider (`-500 ms` to `+500 ms`) if needed to fine-tune lip sync with a clap test.
+
+> [!NOTE]
+> MJPEG mode is video-only and does not carry audio. Switch AWA to **H.264 (RTSP)** for audio streaming.
+
 ---
 
 ## Configuration

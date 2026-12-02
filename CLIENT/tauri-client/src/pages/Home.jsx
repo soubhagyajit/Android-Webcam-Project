@@ -20,6 +20,15 @@ function Home() {
   const [flipV, setFlipV] = useState(false);
   const [showStats, setShowStats] = useState(true);
 
+  // Audio output settings (WASAPI via cpal, RTSP mode only)
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [audioDevices, setAudioDevices] = useState([]);
+  const [audioDevice, setAudioDevice] = useState("");
+  const [audioVolume, setAudioVolume] = useState(1.0);
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [audioDelayMs, setAudioDelayMs] = useState(0);
+  const [audioStats, setAudioStats] = useState(null);
+
   const [streamProtocol, setStreamProtocol] = useState("mjpeg");
   const [httpPort, setHttpPort] = useState("8080");
   const [rtspPort, setRtspPort] = useState("8554");
@@ -179,6 +188,18 @@ function Home() {
         }
         const savedShowStats = await store.get("showStats");
         if (typeof savedShowStats === "boolean") setShowStats(savedShowStats);
+        const savedAudio = await store.get("audio");
+        if (savedAudio && typeof savedAudio === "object") {
+          if (typeof savedAudio.enabled === "boolean") setAudioEnabled(savedAudio.enabled);
+          if (typeof savedAudio.device === "string") setAudioDevice(savedAudio.device);
+          if (typeof savedAudio.volume === "number" && Number.isFinite(savedAudio.volume)) {
+            setAudioVolume(savedAudio.volume);
+          }
+          if (typeof savedAudio.muted === "boolean") setAudioMuted(savedAudio.muted);
+          if (typeof savedAudio.delayMs === "number" && Number.isFinite(savedAudio.delayMs)) {
+            setAudioDelayMs(Math.round(savedAudio.delayMs));
+          }
+        }
         const savedMode = await store.get("connectionMode");
         const savedIP = await store.get("phoneIP");
         const lastWifiDevice = await store.get("lastWifiDevice");
@@ -243,6 +264,51 @@ function Home() {
         .catch((e) => console.error("Could not save stats visibility setting:", e));
     }
   }, [showStats, preferencesLoaded]);
+
+  const refreshAudioDevices = async () => {
+    try {
+      const list = await invoke("list_audio_devices");
+      setAudioDevices(Array.isArray(list) ? list : []);
+    } catch (error) {
+      console.error("Failed to list audio devices:", error);
+    }
+  };
+
+  useEffect(() => {
+    refreshAudioDevices();
+  }, []);
+
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    invoke("set_audio_enabled", { enabled: audioEnabled }).catch((e) =>
+      console.error("set_audio_enabled failed:", e),
+    );
+    invoke("set_audio_device", { deviceName: audioDevice || null }).catch((e) =>
+      console.error("set_audio_device failed:", e),
+    );
+    invoke("set_audio_volume", { volume: audioVolume }).catch((e) =>
+      console.error("set_audio_volume failed:", e),
+    );
+    invoke("set_audio_muted", { muted: audioMuted }).catch((e) =>
+      console.error("set_audio_muted failed:", e),
+    );
+    invoke("set_audio_delay_ms", { delayMs: audioDelayMs }).catch((e) =>
+      console.error("set_audio_delay_ms failed:", e),
+    );
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("audio", {
+          enabled: audioEnabled,
+          device: audioDevice,
+          volume: audioVolume,
+          muted: audioMuted,
+          delayMs: audioDelayMs,
+        })
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save audio settings:", e));
+    }
+  }, [audioEnabled, audioDevice, audioVolume, audioMuted, audioDelayMs, preferencesLoaded]);
 
   useEffect(() => {
     let unlisten;
@@ -811,6 +877,11 @@ function Home() {
     if (!base || !clientId) return;
     try {
       const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { timeoutMs: 2000 });
+      if (response.status === 404) {
+        // Older AWA builds do not implement /activity; allow the stream to connect directly.
+        activityLeaseActiveRef.current = true;
+        return;
+      }
       if (!response.ok) throw new Error(`Activity endpoint returned HTTP ${response.status}`);
       activityLeaseActiveRef.current = true;
     } catch (error) {
@@ -1049,13 +1120,15 @@ function Home() {
       if (disposed || inFlight) return;
       inFlight = true;
       const base = activityBaseRef.current || serverURL;
-      const [phoneStats, clientStats] = await Promise.all([
+      const [phoneStats, clientStats, aStats] = await Promise.all([
         fetchUrl(`${base}/stats`, { timeoutMs: 1500 })
           .then((response) => response.ok ? response.json() : null)
           .catch(() => null),
         invoke("sender_stats").catch(() => null),
+        invoke("audio_stats").catch(() => null),
       ]);
       if (!disposed) {
+        setAudioStats(aStats);
         setStats({
           mobile_cpu_percent: phoneStats?.mobile_cpu_percent ?? null,
           mobile_battery_temp_c: phoneStats?.mobile_battery_temp_c ?? null,
@@ -1586,8 +1659,105 @@ function Home() {
             >
               {!vc ? "Start Virtual Cam" : "Stop"}
             </button>
+          </div>
 
+          <div className="space-y-3 pt-2 border-t border-slate-800">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                Audio Output (RTSP)
+              </label>
+              <button
+                type="button"
+                onClick={() => setAudioEnabled((v) => !v)}
+                aria-pressed={audioEnabled}
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-colors cursor-pointer ${audioEnabled ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-800/70 text-slate-400"}`}
+              >
+                {audioEnabled ? "Enabled" : "Off"}
+              </button>
+            </div>
+            {streamProtocol === "mjpeg" && isConnected && (
+              <p className="text-[11px] text-amber-300/90">
+                MJPEG mode is video-only. Switch AWA to H.264 (RTSP) for microphone audio.
+              </p>
+            )}
+            <div className={`space-y-2.5 ${audioEnabled ? "" : "opacity-50"}`}>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">Output Device</span>
+                  <button
+                    type="button"
+                    onClick={refreshAudioDevices}
+                    className="text-[10px] text-brand-400 hover:text-brand-300 cursor-pointer"
+                  >
+                    Refresh
+                  </button>
+                </div>
+                <select
+                  id="audioOutputDevice"
+                  value={audioDevice}
+                  onChange={(e) => setAudioDevice(e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-200 outline-none focus:ring-1 focus:ring-brand-500"
+                >
+                  <option value="">System Default</option>
+                  {audioDevices.map((dev) => (
+                    <option key={dev.name} value={dev.name}>
+                      {dev.name}{dev.is_default ? " (Default)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAudioMuted((m) => !m)}
+                  aria-pressed={audioMuted}
+                  className={`shrink-0 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${audioMuted ? "border-red-500/60 bg-red-500/15 text-red-300" : "border-slate-700 bg-slate-800/70 text-slate-300"}`}
+                >
+                  {audioMuted ? "Unmute" : "Mute"}
+                </button>
+                <div className="flex-1 space-y-0.5">
+                  <div className="flex justify-between text-[10px] text-slate-400">
+                    <span>Volume</span>
+                    <span className="font-mono text-brand-400">{Math.round(audioVolume * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="2"
+                    step="0.05"
+                    value={audioVolume}
+                    onChange={(e) => setAudioVolume(Number(e.target.value))}
+                    className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500"
+                    aria-label="Audio volume"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-0.5">
+                <div className="flex justify-between text-[10px] text-slate-400">
+                  <span>A/V Sync Offset</span>
+                  <span className="font-mono text-brand-400">
+                    {audioDelayMs > 0 ? `+${audioDelayMs}` : audioDelayMs} ms
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="-500"
+                  max="500"
+                  step="10"
+                  value={audioDelayMs}
+                  onChange={(e) => setAudioDelayMs(Number(e.target.value))}
+                  className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500"
+                  aria-label="Audio delay offset in milliseconds"
+                />
+                <div className="flex justify-between text-[8px] text-slate-400 uppercase">
+                  <span>-500ms</span>
+                  <span>0ms</span>
+                  <span>+500ms</span>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="mt-auto p-4 bg-slate-900/80 rounded-xl border border-slate-800/50 shrink-0">
@@ -1644,6 +1814,14 @@ function Home() {
                   <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.client_fps, " fps")}</span></div>
                   <div className="flex justify-between gap-2"><span className="text-slate-400">Receive</span><span>{formatStat(stats.client_rx_mbps, " Mbps")}</span></div>
                 </div>
+                {audioStats?.active && (
+                  <div className="col-span-2 border-t border-slate-800/80 pt-2 flex flex-wrap justify-between gap-x-3 gap-y-1 text-[10px] text-slate-300">
+                    <span>Audio buf: <strong className="text-emerald-300">{formatStat(audioStats.buffer_ms, "ms", 0)}</strong>/{formatStat(audioStats.target_ms, "ms", 0)}</span>
+                    <span>A/V: <strong>{formatStat(audioStats.av_sync_ms, "ms", 0)}</strong></span>
+                    <span>Drift: <strong>{formatStat(audioStats.drift_ppm, "ppm", 0)}</strong></span>
+                    <span>Underruns: <strong>{audioStats.underruns}</strong></span>
+                  </div>
+                )}
               </div>
             )}
           </div>

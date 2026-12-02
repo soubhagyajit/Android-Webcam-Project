@@ -173,7 +173,7 @@ class CameraViewModel : ViewModel() {
     private var hidePreviewRunnable: Runnable? = null
     private val previewPeekDurationMs = 50000L
 
-    private val _streamMode = mutableStateOf(StreamMode.MJPEG)
+    private val _streamMode = mutableStateOf(StreamMode.H264_RTSP)
     val streamMode: State<StreamMode> = _streamMode
 
     private val _wirelessDiscoveryEnabled = mutableStateOf(true)
@@ -182,6 +182,8 @@ class CameraViewModel : ViewModel() {
     val statisticsEnabled: State<Boolean> = _statisticsEnabled
     private val _lowLatencyMode = mutableStateOf(true)
     val lowLatencyMode: State<Boolean> = _lowLatencyMode
+    private val _backgroundStreamingEnabled = mutableStateOf(true)
+    val backgroundStreamingEnabled: State<Boolean> = _backgroundStreamingEnabled
 
     private val _audioEnabled = mutableStateOf(false)
     val audioEnabled: State<Boolean> = _audioEnabled
@@ -543,9 +545,13 @@ class CameraViewModel : ViewModel() {
 
         VideoStreamServer.start(8080)
         val preferences = context.applicationContext.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+        val savedMode = preferences.getString("stream_mode", StreamMode.H264_RTSP.name)
+        _streamMode.value = runCatching { StreamMode.valueOf(savedMode ?: StreamMode.H264_RTSP.name) }
+            .getOrDefault(StreamMode.H264_RTSP)
         _wirelessDiscoveryEnabled.value = preferences.getBoolean("wireless_discovery_enabled", true)
         _statisticsEnabled.value = preferences.getBoolean("statistics_enabled", true)
         _lowLatencyMode.value = preferences.getBoolean("low_latency_mode", true)
+        _backgroundStreamingEnabled.value = preferences.getBoolean("background_streaming_enabled", true)
         val micGranted = hasRecordAudioPermission()
         _hasAudioPermission.value = micGranted
         // Default microphone audio to ON once RECORD_AUDIO permission is granted,
@@ -556,8 +562,24 @@ class CameraViewModel : ViewModel() {
             micGranted
         }
         _audioMuted.value = preferences.getBoolean("audio_muted", false)
+        refreshResolutions()
+        StreamForegroundService.onStopRequested = {
+            mainHandler.post {
+                if (_isServerRunning.value) toggleServer()
+            }
+        }
         if (_wirelessDiscoveryEnabled.value) {
             AwaDiscovery.register(context.applicationContext, 8080, _streamMode.value.name)
+        }
+        if (_isServerRunning.value && _streamMode.value == StreamMode.H264_RTSP) {
+            startRtspWakeListener()
+            if (_backgroundStreamingEnabled.value) {
+                StreamForegroundService.start(
+                    context.applicationContext,
+                    withMicrophone = shouldStreamAudio(),
+                    isStreaming = false
+                )
+            }
         }
     }
 
@@ -661,6 +683,22 @@ class CameraViewModel : ViewModel() {
         }
     }
 
+    fun setBackgroundStreamingEnabled(enabled: Boolean) {
+        _backgroundStreamingEnabled.value = enabled
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("background_streaming_enabled", enabled)?.apply()
+        val ctx = appContext ?: return
+        if (enabled && _isServerRunning.value) {
+            StreamForegroundService.start(
+                ctx,
+                withMicrophone = shouldStreamAudio(),
+                isStreaming = rtspCamera != null || mjpegCamera != null
+            )
+        } else if (!enabled && rtspCamera == null && mjpegCamera == null) {
+            StreamForegroundService.stop(ctx)
+        }
+    }
+
     /** Capped low-latency bitrate by resolution to avoid Wi-Fi bufferbloat. */
     private fun lowLatencyBitrateFor(size: Size): Int {
         val pixels = size.width * size.height
@@ -677,10 +715,16 @@ class CameraViewModel : ViewModel() {
         if (_isServerRunning.value) {
             _isServerRunning.value = false
             stopActiveStream()
+            appContext?.let { StreamForegroundService.stop(it) }
         } else {
             _isServerRunning.value = true
             if (_streamMode.value == StreamMode.H264_RTSP) {
                 startRtspWakeListener()
+                if (_backgroundStreamingEnabled.value) {
+                    appContext?.let {
+                        StreamForegroundService.start(it, withMicrophone = shouldStreamAudio(), isStreaming = false)
+                    }
+                }
             } else if (hasActiveClient) {
                 startActiveStream()
             }
@@ -693,6 +737,8 @@ class CameraViewModel : ViewModel() {
 
         if (wasRunning) stopActiveStream()
         _streamMode.value = mode
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putString("stream_mode", mode.name)?.apply()
         refreshResolutions()
         if (_wirelessDiscoveryEnabled.value) {
             AwaDiscovery.unregister()
@@ -1169,7 +1215,13 @@ class CameraViewModel : ViewModel() {
             .onFailure { Log.e("AWA", "RTSP camera stop failed", it) }
         if (camera != null) {
             rtspStoppedAtMs = System.currentTimeMillis()
-            appContext?.let { StreamForegroundService.stop(it) }
+            appContext?.let { ctx ->
+                if (_backgroundStreamingEnabled.value && _isServerRunning.value) {
+                    StreamForegroundService.start(ctx, withMicrophone = shouldStreamAudio(), isStreaming = false)
+                } else {
+                    StreamForegroundService.stop(ctx)
+                }
+            }
         }
         _isPreviewActive.value = false
     }

@@ -46,6 +46,8 @@ import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DropdownMenuItem
@@ -143,14 +145,13 @@ fun CameraScreen(camView: CameraViewModel = viewModel()) {
         CameraContent(camView)
     } else {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Camera, audio and local network permissions are required to stream.")
+            Text("Camera and local network permissions are required to stream.")
         }
     }
 }
 
 fun requiredPermissions(): Array<String> = buildList {
     add(Manifest.permission.CAMERA)
-    add(Manifest.permission.RECORD_AUDIO)
     if (Build.VERSION.SDK_INT >= 37) {
         add(Manifest.permission.ACCESS_LOCAL_NETWORK)
     }
@@ -167,6 +168,8 @@ private fun CameraContent(camView: CameraViewModel) {
     val context = LocalContext.current
 
     val streamMode by camView.streamMode
+    val audioEnabled by camView.audioEnabled
+    val audioMuted by camView.audioMuted
     var showExposureSlider by remember { mutableStateOf(false) }
 
     val settings by camView.settings
@@ -370,6 +373,27 @@ private fun CameraContent(camView: CameraViewModel) {
 
                     }
                 }
+                if (audioEnabled) {
+                    val micActive = streamMode == CameraViewModel.StreamMode.H264_RTSP
+                    Box {
+                        SmallFloatingActionButton(
+                            onClick = {
+                                if (micActive) camView.toggleAudioMuted()
+                            },
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .alpha(if (micActive) 1f else 0.45f)
+                        ) {
+                            Icon(
+                                imageVector = if (audioMuted || !micActive) Icons.Default.MicOff else Icons.Default.Mic,
+                                contentDescription = if (audioMuted) "Unmute Microphone" else "Mute Microphone",
+                                modifier = Modifier.size(22.dp),
+                                tint = if (audioMuted) Color(0xFFFF6B6B) else Color.White
+                            )
+                        }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = {
@@ -481,8 +505,17 @@ fun SettingsPanel(
     val streamMode by camView.streamMode
     val discoveryEnabled by camView.wirelessDiscoveryEnabled
     val statisticsEnabled by camView.statisticsEnabled
+    val audioEnabled by camView.audioEnabled
+    val hasAudioPermission by camView.hasAudioPermission
+    var micPermissionDenied by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
     val context = LocalContext.current
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        micPermissionDenied = !granted
+        camView.refreshAudioPermission(enableIfGranted = granted)
+    }
 
     AnimatedVisibility(
         visible = isOpen,
@@ -549,6 +582,43 @@ fun SettingsPanel(
                             )
                             Spacer(modifier = Modifier.height(16.dp))
                         }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Enable microphone audio", color = Color.White)
+                                val audioSubtitle = when {
+                                    streamMode == CameraViewModel.StreamMode.MJPEG ->
+                                        "MJPEG mode has no audio. Switch to H.264 (RTSP) for mic audio."
+                                    micPermissionDenied && !hasAudioPermission ->
+                                        "Microphone permission denied — video-only mode active."
+                                    else ->
+                                        "Stream 48 kHz mono AAC-LC audio with AEC & noise suppression"
+                                }
+                                Text(
+                                    audioSubtitle,
+                                    color = if (streamMode == CameraViewModel.StreamMode.MJPEG || (micPermissionDenied && !hasAudioPermission))
+                                        Color(0xFFFFCC66) else Color.LightGray,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Switch(
+                                checked = audioEnabled,
+                                onCheckedChange = { enable ->
+                                    if (enable && !hasAudioPermission) {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    } else {
+                                        micPermissionDenied = false
+                                        camView.setAudioEnabled(enable)
+                                    }
+                                }
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),

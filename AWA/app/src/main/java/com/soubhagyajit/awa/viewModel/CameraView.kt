@@ -46,6 +46,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pedro.common.ConnectChecker
+import com.pedro.encoder.utils.CodecUtil
 import com.pedro.library.view.OpenGlView
 import com.pedro.rtspserver.RtspServerCamera2
 import com.pedro.rtspserver.server.ClientListener
@@ -179,6 +180,8 @@ class CameraViewModel : ViewModel() {
     val wirelessDiscoveryEnabled: State<Boolean> = _wirelessDiscoveryEnabled
     private val _statisticsEnabled = mutableStateOf(true)
     val statisticsEnabled: State<Boolean> = _statisticsEnabled
+    private val _lowLatencyMode = mutableStateOf(true)
+    val lowLatencyMode: State<Boolean> = _lowLatencyMode
 
     private val _audioEnabled = mutableStateOf(false)
     val audioEnabled: State<Boolean> = _audioEnabled
@@ -542,6 +545,7 @@ class CameraViewModel : ViewModel() {
         val preferences = context.applicationContext.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
         _wirelessDiscoveryEnabled.value = preferences.getBoolean("wireless_discovery_enabled", true)
         _statisticsEnabled.value = preferences.getBoolean("statistics_enabled", true)
+        _lowLatencyMode.value = preferences.getBoolean("low_latency_mode", true)
         val micGranted = hasRecordAudioPermission()
         _hasAudioPermission.value = micGranted
         // Default microphone audio to ON once RECORD_AUDIO permission is granted,
@@ -645,6 +649,27 @@ class CameraViewModel : ViewModel() {
         _statisticsEnabled.value = enabled
         appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
             ?.edit()?.putBoolean("statistics_enabled", enabled)?.apply()
+    }
+
+    fun setLowLatencyMode(enabled: Boolean) {
+        val changed = _lowLatencyMode.value != enabled
+        _lowLatencyMode.value = enabled
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("low_latency_mode", enabled)?.apply()
+        if (changed && _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+            restartRtspCamera("low_latency_mode=$enabled")
+        }
+    }
+
+    /** Capped low-latency bitrate by resolution to avoid Wi-Fi bufferbloat. */
+    private fun lowLatencyBitrateFor(size: Size): Int {
+        val pixels = size.width * size.height
+        return when {
+            pixels >= 3840 * 2160 -> 10_000_000
+            pixels >= 1920 * 1080 -> 6_000_000
+            pixels >= 1280 * 720 -> 4_000_000
+            else -> 2_500_000
+        }
     }
 
     // --- Unified start/stop ---
@@ -852,12 +877,34 @@ class CameraViewModel : ViewModel() {
             }
         })
 
+        val lowLat = _lowLatencyMode.value
+        val targetBitrate = if (lowLat) lowLatencyBitrateFor(s.resolution.size) else rtspBitrate
+        val iFrameInterval = if (lowLat) 1 else 2
         val videoOk = try {
-            camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, 30, rtspBitrate, 0)
+            if (lowLat) {
+                // Force hardware H.264 encoder, 1s GOP, and capped bitrate to avoid
+                // Wi-Fi/TCP bufferbloat. Note: avoid raw AVCProfileBaseline (profile 66
+                // without constrained flag), which Windows D3D11VA hardware decoders reject.
+                camera.forceCodecType(
+                    CodecUtil.CodecType.HARDWARE,
+                    CodecUtil.CodecType.FIRST_COMPATIBLE_FOUND
+                )
+                camera.prepareVideo(
+                    s.resolution.size.width,
+                    s.resolution.size.height,
+                    30,
+                    targetBitrate,
+                    iFrameInterval,
+                    0
+                )
+            } else {
+                camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, 30, targetBitrate, 0)
+            }
         } catch (e: Exception) {
             Log.e("AWA", "RTSP prepareVideo threw", e)
             false
         }
+        Log.d("AWA", "RTSP video config: lowLat=$lowLat bitrate=$targetBitrate gop=${iFrameInterval}s ok=$videoOk")
         val wantAudio = shouldStreamAudio()
         val audioOk = if (wantAudio) {
             try {

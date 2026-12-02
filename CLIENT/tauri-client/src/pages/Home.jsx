@@ -29,6 +29,12 @@ function Home() {
   const [audioDelayMs, setAudioDelayMs] = useState(0);
   const [audioStats, setAudioStats] = useState(null);
 
+  // Latency & transport settings (Low Latency Mode defaults ON)
+  const [lowLatencyMode, setLowLatencyMode] = useState(true);
+  const [rtspTransport, setRtspTransport] = useState("auto");
+  const [showLatencyOverlay, setShowLatencyOverlay] = useState(false);
+  const [latencyStats, setLatencyStats] = useState(null);
+
   const [streamProtocol, setStreamProtocol] = useState("mjpeg");
   const [httpPort, setHttpPort] = useState("8080");
   const [rtspPort, setRtspPort] = useState("8554");
@@ -200,6 +206,14 @@ function Home() {
             setAudioDelayMs(Math.round(savedAudio.delayMs));
           }
         }
+        const savedLowLatency = await store.get("lowLatencyMode");
+        if (typeof savedLowLatency === "boolean") setLowLatencyMode(savedLowLatency);
+        const savedTransport = await store.get("rtspTransport");
+        if (savedTransport === "auto" || savedTransport === "tcp" || savedTransport === "udp") {
+          setRtspTransport(savedTransport);
+        }
+        const savedOverlay = await store.get("showLatencyOverlay");
+        if (typeof savedOverlay === "boolean") setShowLatencyOverlay(savedOverlay);
         const savedMode = await store.get("connectionMode");
         const savedIP = await store.get("phoneIP");
         const lastWifiDevice = await store.get("lastWifiDevice");
@@ -309,6 +323,26 @@ function Home() {
         .catch((e) => console.error("Could not save audio settings:", e));
     }
   }, [audioEnabled, audioDevice, audioVolume, audioMuted, audioDelayMs, preferencesLoaded]);
+
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    invoke("set_low_latency_mode", { enabled: lowLatencyMode }).catch((e) =>
+      console.error("set_low_latency_mode failed:", e),
+    );
+    invoke("set_rtsp_transport", { mode: rtspTransport }).catch((e) =>
+      console.error("set_rtsp_transport failed:", e),
+    );
+    const store = settingsStore.current;
+    if (store) {
+      Promise.all([
+        store.set("lowLatencyMode", lowLatencyMode),
+        store.set("rtspTransport", rtspTransport),
+        store.set("showLatencyOverlay", showLatencyOverlay),
+      ])
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save latency settings:", e));
+    }
+  }, [lowLatencyMode, rtspTransport, showLatencyOverlay, preferencesLoaded]);
 
   useEffect(() => {
     let unlisten;
@@ -1098,7 +1132,9 @@ function Home() {
   };
 
   useEffect(() => {
-    if (!isConnected || !showStats) {
+    if (!isConnected || (!showStats && !showLatencyOverlay)) {
+      setLatencyStats(null);
+      setAudioStats(null);
       setStats({
         mobile_cpu_percent: null,
         mobile_battery_temp_c: null,
@@ -1120,15 +1156,17 @@ function Home() {
       if (disposed || inFlight) return;
       inFlight = true;
       const base = activityBaseRef.current || serverURL;
-      const [phoneStats, clientStats, aStats] = await Promise.all([
+      const [phoneStats, clientStats, aStats, lStats] = await Promise.all([
         fetchUrl(`${base}/stats`, { timeoutMs: 1500 })
           .then((response) => response.ok ? response.json() : null)
           .catch(() => null),
         invoke("sender_stats").catch(() => null),
         invoke("audio_stats").catch(() => null),
+        invoke("sender_latency_stats").catch(() => null),
       ]);
       if (!disposed) {
         setAudioStats(aStats);
+        setLatencyStats(lStats);
         setStats({
           mobile_cpu_percent: phoneStats?.mobile_cpu_percent ?? null,
           mobile_battery_temp_c: phoneStats?.mobile_battery_temp_c ?? null,
@@ -1151,7 +1189,7 @@ function Home() {
       disposed = true;
       clearInterval(timer);
     };
-  }, [isConnected, serverURL, showStats]);
+  }, [isConnected, serverURL, showStats, showLatencyOverlay]);
 
   const formatStat = (value, unit, digits = 1) =>
     value == null || !Number.isFinite(Number(value))
@@ -1760,6 +1798,42 @@ function Home() {
             </div>
           </div>
 
+          <div className="space-y-3 pt-2 border-t border-slate-800">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                Low Latency Mode
+              </label>
+              <button
+                type="button"
+                onClick={() => setLowLatencyMode((v) => !v)}
+                aria-pressed={lowLatencyMode}
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-colors cursor-pointer ${lowLatencyMode ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-800/70 text-slate-400"}`}
+              >
+                {lowLatencyMode ? "On" : "Off"}
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] text-slate-400 font-bold uppercase">RTSP Transport</span>
+              <select
+                value={rtspTransport}
+                onChange={(e) => setRtspTransport(e.target.value)}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200 outline-none focus:ring-1 focus:ring-brand-500"
+              >
+                <option value="auto">Auto (UDP Wi-Fi / TCP USB)</option>
+                <option value="udp">UDP (Wi-Fi only)</option>
+                <option value="tcp">TCP</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowLatencyOverlay((v) => !v)}
+              aria-pressed={showLatencyOverlay}
+              className={`w-full border ${showLatencyOverlay ? "border-cyan-500/60 bg-cyan-500/10 text-cyan-200" : "border-slate-700 text-slate-300"} py-1.5 rounded-lg text-xs transition-all cursor-pointer`}
+            >
+              {showLatencyOverlay ? "Hide Latency Debug Overlay" : "Show Latency Debug Overlay"}
+            </button>
+          </div>
+
           <div className="mt-auto p-4 bg-slate-900/80 rounded-xl border border-slate-800/50 shrink-0">
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs text-slate-400">Status</span>
@@ -1919,6 +1993,19 @@ function Home() {
               >
                 {previewActive ? "Preview on · 30s" : "Show Preview · 30s"}
               </button>
+            )}
+            {isConnected && showLatencyOverlay && latencyStats && (
+              <div className="absolute top-5 left-5 z-10 rounded-xl border border-cyan-500/40 bg-slate-950/85 px-3.5 py-2.5 font-mono text-[11px] text-slate-200 shadow-lg backdrop-blur-sm space-y-0.5 pointer-events-none">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                  Latency Debug · {latencyStats.transport?.toUpperCase() || "RTSP"} {latencyStats.low_latency_mode ? "(Low-Lat)" : "(Quality)"}
+                </div>
+                <div>PC Pipeline: <span className="text-emerald-300 font-bold">{formatStat(latencyStats.pipeline_ms, " ms")}</span> (dec {formatStat(latencyStats.decode_ms, "ms")} + conv {formatStat(latencyStats.convert_ms, "ms")} + vc {formatStat(latencyStats.vc_handoff_ms, "ms")})</div>
+                <div>Open/Probe: {formatStat(latencyStats.rtsp_open_ms, " ms", 0)} · 1st Frame: {formatStat(latencyStats.first_frame_ms, " ms", 0)}</div>
+                <div>Frame Δ: {formatStat(latencyStats.inter_frame_ms, " ms")} · Jitter: {formatStat(latencyStats.jitter_ms, " ms")} · Drops: {latencyStats.dropped_frames}</div>
+                {audioStats?.active && (
+                  <div>Audio: buf {formatStat(audioStats.buffer_ms, "ms", 0)}/{formatStat(audioStats.target_ms, "ms", 0)} · A/V {formatStat(audioStats.av_sync_ms, "ms", 0)} · drift {formatStat(audioStats.drift_ppm, "ppm", 0)} · ur {audioStats.underruns}</div>
+                )}
+              </div>
             )}
           </div>
 

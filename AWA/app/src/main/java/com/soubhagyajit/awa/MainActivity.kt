@@ -505,6 +505,7 @@ fun SettingsPanel(
     val streamMode by camView.streamMode
     val discoveryEnabled by camView.wirelessDiscoveryEnabled
     val statisticsEnabled by camView.statisticsEnabled
+    val lowLatencyMode by camView.lowLatencyMode
     val audioEnabled by camView.audioEnabled
     val hasAudioPermission by camView.hasAudioPermission
     var micPermissionDenied by remember { mutableStateOf(false) }
@@ -616,6 +617,24 @@ fun SettingsPanel(
                                     }
                                 }
                             )
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Low latency mode", color = Color.White)
+                                Text(
+                                    "1s keyframe, 0 B-frames, capped bitrate for lowest delay",
+                                    color = Color.LightGray,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Switch(checked = lowLatencyMode, onCheckedChange = camView::setLowLatencyMode)
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))

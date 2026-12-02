@@ -118,23 +118,25 @@ The system supports both USB and Wi-Fi connections, giving users flexibility bet
 ### AWA – Android Webcam App
 
 - Up to **4K video resolution**, depending on device capabilities.
-- Front and rear camera switching.
-- Manual and automatic focus controls.
-- Exposure control.
-- Zoom and camera lens switching.
-- USB and Wi-Fi connection modes.
-- Real-time connection status.
-- Optimized battery usage.
+- **Microphone audio streaming** over RTSP (48 kHz mono AAC-LC, 128 kbps, hardware echo cancellation & noise suppression) with on-demand permission, live mute/unmute, audio focus/phone call handling, and `GET`/`POST /audio` REST endpoints.
+- **Background & screen-off streaming** in H.264 (RTSP) mode via an Android 14+ foreground service (`camera|microphone`) with `PARTIAL_WAKE_LOCK` and low-latency `WifiLock`.
+- **Low Latency Mode** (default ON): 1-second keyframe interval, hardware H.264 encoder, 0 B-frames, and capped bitrate.
+- Redesigned pro-camera HUD UI with safe-area padding for navigation bars and display cutouts.
+- Front and rear camera switching, flash/torch, manual & automatic focus, exposure, and zoom controls.
+- USB and Wi-Fi connection modes with mDNS discovery.
+- Optimized battery usage and burn-in-safe dim mode.
 
 **Planned**
 - Adjustable frame rate (15, 30 and 60 FPS).
 
 ### AWC – Desktop Client
 
-- Virtual webcam device.
-- Compatible with Zoom, Microsoft Teams, Google Meet, OBS Studio, Discord and more.
-- Clean, modern user interface.
-- Connection statistics.
+- Virtual webcam device (`Softcam`) with instant `Condvar`-based frame handoff.
+- **WASAPI audio output** (via `cpal`) for RTSP streams with selectable output device (e.g. VB-Cable / Virtual Audio Cable for OBS Studio), volume slider, mute toggle, **-500 to +500 ms A/V sync offset**, and a 20–60 ms drift-corrected ring buffer for multi-hour sessions.
+- **Low Latency Mode** (default ON): FFmpeg `nobuffer`/`low_delay`, minimal probe/analyze time, `AV_CODEC_FLAG_LOW_DELAY` + slice threading, late-frame dropping, and automatic **UDP on Wi-Fi** (with TCP fallback) / **TCP on USB**.
+- **Latency Debug Overlay** showing real-time decode, conversion, virtual cam handoff, jitter, dropped frames, and audio buffer/sync telemetry.
+- Compatible with OBS Studio, Zoom, Microsoft Teams, Google Meet, Discord and more.
+- Clean, modern user interface with live phone & client statistics.
 - USB and Wi-Fi connectivity.
 
 ### Connection Modes
@@ -361,10 +363,11 @@ Please use [GitHub Issues](https://github.com/soubhagyajit/Android-Webcam-Projec
 
 The following are some of the planned improvements and upcoming features.
 
-- [ ] Stream while the phone screen is off or locked (currently only dim mode is available).
-- [ ] Background service support.
-- [ ] Further UI and layout optimizations.
-- [ ] Audio streaming support.
+- [x] Stream while the phone screen is off or locked (RTSP mode via foreground service + WakeLock/WifiLock).
+- [x] Background service support (Android 14+ `camera|microphone` foreground service).
+- [x] Further UI and layout optimizations (redesigned pro-camera HUD + safe-area padding).
+- [x] Audio streaming support (48 kHz mono AAC-LC over RTSP + WASAPI virtual cable output with A/V sync).
+- [x] Low-latency streaming pipeline (Low Latency Mode, UDP on Wi-Fi, FFmpeg/decoder/VC optimizations & debug overlay).
 - [ ] Recording functionality.
 - [x] Android application published on Google Play.
 

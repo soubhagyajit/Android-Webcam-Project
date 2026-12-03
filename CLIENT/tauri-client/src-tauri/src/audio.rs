@@ -8,9 +8,12 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Target steady-state audio buffer depth (20–60 ms window; 40 ms nominal).
-const TARGET_BUFFER_MS: f32 = 40.0;
-const MIN_BUFFER_MS: f32 = 18.0;
+/// Target steady-state audio buffer depth (20–60 ms window; 55 ms nominal so at
+/// least two 21.3 ms AAC frames + Wi-Fi/WASAPI jitter are always buffered).
+const TARGET_BUFFER_MS: f32 = 55.0;
+/// Never shrink below 40 ms (~2 AAC frames) so A/V sync adjustments cannot starve
+/// the WASAPI callback between consecutive 21.3 ms AAC packets.
+const MIN_BUFFER_MS: f32 = 40.0;
 const MAX_BUFFER_MS: f32 = 600.0;
 /// Ring buffer capacity in milliseconds (headroom for up to +500 ms sync offset).
 const RING_CAPACITY_MS: usize = 1000;
@@ -221,7 +224,9 @@ impl AudioPlayer {
         let mut frac_pos: f64 = 0.0;
         let mut prev_frame = vec![0.0_f32; channels];
         let mut curr_frame = vec![0.0_f32; channels];
-        let mut has_frames = false;
+        // Pre-buffer until we reach target_frames on startup and after any underrun,
+        // preventing the callback from oscillating between 0 ms and 1 packet (stuttering).
+        let mut buffering = true;
         let mut muted_ramp: f32 = 0.0;
 
         // Core f32 rendering closure shared across f32/i16/u16 device sample formats.
@@ -230,39 +235,19 @@ impl AudioPlayer {
             let avail_frames = consumer.occupied_len() / channels;
             let target_frames = cb_state_clone.target_frames.load(Ordering::Relaxed) as f32;
 
-            // Exponential moving average of buffer occupancy (~0.5s time constant).
-            smoothed_fill_frames = smoothed_fill_frames * 0.985 + (avail_frames as f32) * 0.015;
-            let error_frames = smoothed_fill_frames - target_frames;
-            let deadband_frames = (sample_rate as f32) * 0.006; // +/- 6 ms deadband
-
-            // Gentle proportional rate adjustment (±0.8% max = ±8000 ppm) so clock
-            // drift between phone and PC never accumulates over multi-hour sessions
-            // and never causes audible pitch warble or clicks.
-            let rate_step: f64 = if error_frames.abs() <= deadband_frames {
-                1.0
-            } else {
-                let adj = (error_frames / (sample_rate as f32 * 0.5)).clamp(-0.008, 0.008);
-                1.0 + adj as f64
-            };
-
             let buffer_ms = (avail_frames as f32) * 1000.0 / (sample_rate as f32);
             let target_ms = target_frames * 1000.0 / (sample_rate as f32);
-            let drift_ppm = ((rate_step - 1.0) * 1_000_000.0) as f32;
             STATS_BUFFER_MS_BITS.store(buffer_ms.to_bits(), Ordering::Relaxed);
             STATS_TARGET_MS_BITS.store(target_ms.to_bits(), Ordering::Relaxed);
-            STATS_DRIFT_PPM_BITS.store(drift_ppm.to_bits(), Ordering::Relaxed);
 
-            let muted = AUDIO_MUTED.load(Ordering::Relaxed);
-            let target_gain = if muted {
-                0.0
-            } else {
-                f32::from_bits(AUDIO_VOLUME_BITS.load(Ordering::Relaxed))
-            };
-
-            // Prime the two interpolation frames on first audio arrival.
-            if !has_frames {
-                if consumer.occupied_len() < channels * 2 {
+            // Wait until the ring buffer has accumulated target_frames before starting
+            // (or resuming after an underrun) so we never stutter packet-by-packet.
+            if buffering {
+                let min_start = (target_frames as usize).max(out_frames + 2);
+                if avail_frames < min_start {
                     out_samples.fill(0.0);
+                    muted_ramp = 0.0;
+                    STATS_DRIFT_PPM_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
                     return;
                 }
                 for ch in 0..channels {
@@ -272,8 +257,34 @@ impl AudioPlayer {
                     curr_frame[ch] = consumer.try_pop().unwrap_or(0.0);
                 }
                 frac_pos = 0.0;
-                has_frames = true;
+                smoothed_fill_frames = avail_frames as f32;
+                buffering = false;
             }
+
+            // Exponential moving average of buffer occupancy (~0.5s time constant).
+            smoothed_fill_frames = smoothed_fill_frames * 0.985 + (avail_frames as f32) * 0.015;
+            let error_frames = smoothed_fill_frames - target_frames;
+            let deadband_frames = (sample_rate as f32) * 0.010; // +/- 10 ms deadband
+
+            // Gentle proportional rate adjustment (±0.5% max = ±5000 ppm) so clock
+            // drift between phone and PC never accumulates over multi-hour sessions
+            // and never causes audible pitch warble or clicks.
+            let rate_step: f64 = if error_frames.abs() <= deadband_frames {
+                1.0
+            } else {
+                let adj = (error_frames / (sample_rate as f32 * 0.8)).clamp(-0.005, 0.005);
+                1.0 + adj as f64
+            };
+
+            let drift_ppm = ((rate_step - 1.0) * 1_000_000.0) as f32;
+            STATS_DRIFT_PPM_BITS.store(drift_ppm.to_bits(), Ordering::Relaxed);
+
+            let muted = AUDIO_MUTED.load(Ordering::Relaxed);
+            let target_gain = if muted {
+                0.0
+            } else {
+                f32::from_bits(AUDIO_VOLUME_BITS.load(Ordering::Relaxed))
+            };
 
             let mut underran = false;
             for f in 0..out_frames {
@@ -289,7 +300,7 @@ impl AudioPlayer {
                         frac_pos -= 1.0;
                     } else {
                         underran = true;
-                        // Decay smoothly toward silence on underrun.
+                        // Decay smoothly toward silence and re-enter pre-buffering.
                         for ch in 0..channels {
                             prev_frame[ch] *= 0.9;
                             curr_frame[ch] = 0.0;
@@ -309,6 +320,7 @@ impl AudioPlayer {
             }
 
             if underran {
+                buffering = true;
                 STATS_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
             }
         };
@@ -475,11 +487,11 @@ mod tests {
     #[test]
     fn test_target_frames_clamping() {
         set_audio_delay_ms(0);
-        assert_eq!(compute_target_frames(48_000, 0.0), 1920); // 40 ms @ 48 kHz
+        assert_eq!(compute_target_frames(48_000, 0.0), 2640); // 55 ms @ 48 kHz
         set_audio_delay_ms(200);
-        assert_eq!(compute_target_frames(48_000, 0.0), 11_520); // 240 ms @ 48 kHz
+        assert_eq!(compute_target_frames(48_000, 0.0), 12_240); // 255 ms @ 48 kHz
         set_audio_delay_ms(-500);
-        assert_eq!(compute_target_frames(48_000, 0.0), 864); // clamped to MIN_BUFFER_MS (18 ms)
+        assert_eq!(compute_target_frames(48_000, 0.0), 1920); // clamped to MIN_BUFFER_MS (40 ms)
         set_audio_delay_ms(0);
     }
 }

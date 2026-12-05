@@ -350,7 +350,7 @@ class CameraViewModel : ViewModel() {
                             stopRtspCamera()
                             startRtspWakeListener()
                         }
-                    } else {
+                    } else if (!localPreviewPinned) {
                         stopActiveStream()
                     }
                 }
@@ -734,8 +734,12 @@ class CameraViewModel : ViewModel() {
     fun setStreamMode(mode: StreamMode) {
         if (_streamMode.value == mode) return
         val wasRunning = _isServerRunning.value
+        val wasPreviewPinned = localPreviewPinned
 
         if (wasRunning) stopActiveStream()
+        if (mode != StreamMode.MJPEG) {
+            previewView = null
+        }
         _streamMode.value = mode
         appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
             ?.edit()?.putString("stream_mode", mode.name)?.apply()
@@ -746,10 +750,15 @@ class CameraViewModel : ViewModel() {
         }
 
         if (!wasRunning) return
+        if (wasPreviewPinned) {
+            localPreviewPinned = true
+            _showLocalPreview.value = true
+            startPreviewHideTimer()
+        }
         if (mode == StreamMode.H264_RTSP) {
             startRtspWakeListener()
             if (localPreviewPinned) scheduleRtspCameraStart()
-        } else if (hasActiveClient) {
+        } else if (hasActiveClient || localPreviewPinned) {
             startActiveStream()
         }
     }
@@ -785,8 +794,15 @@ class CameraViewModel : ViewModel() {
         localPreviewPinned = true
         _showLocalPreview.value = true
         startPreviewHideTimer()
-        if (_streamMode.value == StreamMode.H264_RTSP) {
-            if (rtspCamera == null) scheduleRtspCameraStart()
+        when (_streamMode.value) {
+            StreamMode.H264_RTSP -> {
+                if (rtspCamera == null) scheduleRtspCameraStart()
+            }
+            StreamMode.MJPEG -> {
+                if (mjpegCamera == null && lifecycleOwner != null && previewView != null) {
+                    bindCamera()
+                }
+            }
         }
     }
 
@@ -802,11 +818,19 @@ class CameraViewModel : ViewModel() {
         hidePreviewRunnable = null
         localPreviewPinned = false
         _showLocalPreview.value = false
-        if (_streamMode.value == StreamMode.H264_RTSP &&
-            (rtspCamera?.getStreamClient()?.getNumClients() ?: 0) == 0
-        ) {
-            stopRtspCamera()
-            if (restoreRtspWakeListener && _isServerRunning.value) startRtspWakeListener()
+        when (_streamMode.value) {
+            StreamMode.H264_RTSP -> {
+                if ((rtspCamera?.getStreamClient()?.getNumClients() ?: 0) == 0) {
+                    stopRtspCamera()
+                    if (restoreRtspWakeListener && _isServerRunning.value) startRtspWakeListener()
+                }
+            }
+            StreamMode.MJPEG -> {
+                if (!hasActiveClient && mjpegCamera != null) {
+                    unbindCamera()
+                    _isPreviewActive.value = false
+                }
+            }
         }
     }
 
@@ -836,7 +860,7 @@ class CameraViewModel : ViewModel() {
         appContext = context.applicationContext
         lifecycleOwner = owner
         previewView = preview
-        if (_streamMode.value == StreamMode.MJPEG && _isServerRunning.value && hasActiveClient) {
+        if (_streamMode.value == StreamMode.MJPEG && _isServerRunning.value && (hasActiveClient || localPreviewPinned)) {
             _isPreviewActive.value = true
             bindCamera()
         }
@@ -1241,12 +1265,19 @@ class CameraViewModel : ViewModel() {
         val ctx = appContext ?: return
         val owner = lifecycleOwner ?: return
         val preview = previewView ?: return
+        // If we just stopped Camera2 (RTSP), wait briefly for HAL camera release
+        // before CameraX opens the same camera sensor.
+        val sinceRtspStop = System.currentTimeMillis() - rtspStoppedAtMs
+        if (rtspStoppedAtMs > 0L && sinceRtspStop < 300L) {
+            mainHandler.postDelayed({ bindCamera() }, 300L - sinceRtspStop)
+            return
+        }
         val generation = ++mjpegBindGeneration
         val s = _settings.value
 
         val providerFuture = ProcessCameraProvider.getInstance(ctx)
         providerFuture.addListener({
-            if (generation != mjpegBindGeneration || !_isServerRunning.value || !hasActiveClient || _streamMode.value != StreamMode.MJPEG) {
+            if (generation != mjpegBindGeneration || !_isServerRunning.value || (!hasActiveClient && !localPreviewPinned) || _streamMode.value != StreamMode.MJPEG) {
                 return@addListener
             }
             val provider = providerFuture.get()

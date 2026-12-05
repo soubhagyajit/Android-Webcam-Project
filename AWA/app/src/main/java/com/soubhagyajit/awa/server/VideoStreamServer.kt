@@ -87,9 +87,26 @@ object VideoStreamServer {
         val stream_quality: Int? = null,
     )
 
+    @Serializable
+    data class AudioStateResponse(
+        val enabled: Boolean,
+        val muted: Boolean,
+        val permission_granted: Boolean = false,
+        val supported_in_mode: Boolean = false,
+    )
+
+    @Serializable
+    data class AudioUpdateRequest(
+        val enabled: Boolean? = null,
+        val muted: Boolean? = null,
+    )
+
     var featuresProvider: (() -> FeaturesResponse)? = null
     var settingsProvider: (() -> SettingsResponse)? = null
     var statsProvider: (() -> StatsResponse)? = null
+    var audioProvider: (() -> AudioStateResponse)? = null
+    // Returns null on success, or an error message String if rejected
+    var onAudioUpdated: ((AudioUpdateRequest) -> String?)? = null
 
     @Volatile private var mobileFps: Float? = null
     @Volatile private var mjpegBandwidthMbps: Float? = null
@@ -203,6 +220,39 @@ object VideoStreamServer {
 
                 get("/stats") {
                     call.respond(statsProvider?.invoke() ?: StatsResponse(null, null, null, null, null, null))
+                }
+
+                get("/audio") {
+                    call.respond(
+                        audioProvider?.invoke() ?: AudioStateResponse(
+                            enabled = false,
+                            muted = false,
+                            permission_granted = false,
+                            supported_in_mode = false
+                        )
+                    )
+                }
+
+                post("/audio") {
+                    try {
+                        val request = call.receive<AudioUpdateRequest>()
+                        val error = onAudioUpdated?.invoke(request)
+                        if (error != null) {
+                            call.respond(HttpStatusCode.BadRequest, mapOf("error" to error))
+                        } else {
+                            val current = audioProvider?.invoke() ?: AudioStateResponse(
+                                enabled = false,
+                                muted = false
+                            )
+                            val updated = current.copy(
+                                enabled = request.enabled ?: current.enabled,
+                                muted = request.muted ?: current.muted
+                            )
+                            call.respond(HttpStatusCode.OK, updated)
+                        }
+                    } catch (e: Exception) {
+                        call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Invalid payload")))
+                    }
                 }
 
                 get("/features") {

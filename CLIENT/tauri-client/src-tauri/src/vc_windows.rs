@@ -1,7 +1,7 @@
 // virtual - cam file
 use std::os::raw::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use zune_jpeg::JpegDecoder;
@@ -9,6 +9,10 @@ use zune_jpeg::JpegDecoder;
 static CAM_RUNNING: AtomicBool = AtomicBool::new(false);
 static CAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// Toggleable instant wakeup (Condvar) vs legacy 5 ms polling, for A/B measurement.
+static VC_CONDVAR_WAKEUP: AtomicBool = AtomicBool::new(true);
+static VC_HANDOFF_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static VC_DROPPED_OVERWRITES: AtomicU64 = AtomicU64::new(0);
 
 /// How long a real frame keeps being re-sent when the phone feed goes quiet,
 /// before the "no phone feed" card takes over.
@@ -27,7 +31,31 @@ pub enum IncomingFrame {
     RawBgr(Vec<u8>),
 }
 
-static LATEST_FRAME: Mutex<Option<IncomingFrame>> = Mutex::new(None);
+struct StampedFrame {
+    frame: IncomingFrame,
+    pushed_at: Instant,
+}
+
+static LATEST_FRAME: Mutex<Option<StampedFrame>> = Mutex::new(None);
+static FRAME_READY_CV: Condvar = Condvar::new();
+
+pub fn set_condvar_wakeup(enabled: bool) {
+    VC_CONDVAR_WAKEUP.store(enabled, Ordering::Release);
+    FRAME_READY_CV.notify_one();
+}
+
+pub fn vc_handoff_ms() -> f32 {
+    f32::from_bits(VC_HANDOFF_MS_BITS.load(Ordering::Relaxed))
+}
+
+pub fn vc_dropped_overwrites() -> u64 {
+    VC_DROPPED_OVERWRITES.load(Ordering::Relaxed)
+}
+
+pub fn reset_vc_latency_stats() {
+    VC_HANDOFF_MS_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    VC_DROPPED_OVERWRITES.store(0, Ordering::Relaxed);
+}
 
 pub fn is_cam_running() -> bool {
     CAM_RUNNING.load(Ordering::Relaxed)
@@ -66,7 +94,17 @@ unsafe extern "system" {
 /// Called by sender.rs whenever it has a new frame ready, in whichever
 /// form its source naturally produces. Overwrites rather than queues.
 pub fn push_frame(frame: IncomingFrame) {
-    *LATEST_FRAME.lock().unwrap() = Some(frame);
+    let mut guard = LATEST_FRAME.lock().unwrap();
+    if guard.is_some() {
+        VC_DROPPED_OVERWRITES.fetch_add(1, Ordering::Relaxed);
+    }
+    *guard = Some(StampedFrame {
+        frame,
+        pushed_at: Instant::now(),
+    });
+    if VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
+        FRAME_READY_CV.notify_one();
+    }
 }
 
 fn decode_jpeg_to_bgr(jpeg_bytes: &[u8], width: u32, height: u32, out: &mut [u8]) -> bool {
@@ -267,8 +305,19 @@ fn start_cam(height: u32, width: u32) {
             thread::sleep(Duration::from_millis(20));
             continue;
         }
-        let frame = LATEST_FRAME.lock().unwrap().take();
-        let Some(frame) = frame else {
+        let stamped = if VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
+            let mut guard = LATEST_FRAME.lock().unwrap();
+            if guard.is_none() {
+                guard = FRAME_READY_CV
+                    .wait_timeout(guard, Duration::from_millis(20))
+                    .unwrap()
+                    .0;
+            }
+            guard.take()
+        } else {
+            LATEST_FRAME.lock().unwrap().take()
+        };
+        let Some(stamped) = stamped else {
             // No new frame from the phone. `bgr_scratch` always holds the last
             // real frame (both branches below leave it that way), so a short
             // gap keeps showing video; only a long gap falls back to the card.
@@ -292,11 +341,22 @@ fn start_cam(height: u32, width: u32) {
                 unsafe { scSendFrame(cam, output.as_ptr()) };
                 last_frame_at = Instant::now();
             }
-            thread::sleep(Duration::from_millis(5));
+            if !VC_CONDVAR_WAKEUP.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
             continue;
         };
 
-        match frame {
+        let handoff_ms = stamped.pushed_at.elapsed().as_secs_f32() * 1000.0;
+        let prev_handoff = f32::from_bits(VC_HANDOFF_MS_BITS.load(Ordering::Relaxed));
+        let smoothed = if prev_handoff == 0.0 {
+            handoff_ms
+        } else {
+            prev_handoff * 0.85 + handoff_ms * 0.15
+        };
+        VC_HANDOFF_MS_BITS.store(smoothed.to_bits(), Ordering::Relaxed);
+
+        match stamped.frame {
             IncomingFrame::Jpeg(jpeg_bytes) => {
                 if !decode_jpeg_to_bgr(&jpeg_bytes, width, height, &mut bgr_scratch) {
                     continue;
@@ -327,4 +387,57 @@ fn start_cam(height: u32, width: u32) {
 
     unsafe { scDeleteCamera(cam) };
     CAM_CLIENT_CONNECTED.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_vc_handoff_polling_vs_condvar() {
+        for (label, use_cv) in [("legacy_5ms_poll", false), ("condvar_wakeup", true)] {
+            set_condvar_wakeup(use_cv);
+            *LATEST_FRAME.lock().unwrap() = None;
+            let running = std::sync::Arc::new(AtomicBool::new(true));
+            let r2 = running.clone();
+            let consumer = thread::spawn(move || {
+                let mut latencies = Vec::with_capacity(30);
+                while r2.load(Ordering::Relaxed) || LATEST_FRAME.lock().unwrap().is_some() {
+                    let item = if use_cv {
+                        let mut g = LATEST_FRAME.lock().unwrap();
+                        if g.is_none() {
+                            g = FRAME_READY_CV.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                        }
+                        g.take()
+                    } else {
+                        let v = LATEST_FRAME.lock().unwrap().take();
+                        if v.is_none() {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        v
+                    };
+                    if let Some(s) = item {
+                        latencies.push(s.pushed_at.elapsed().as_secs_f32() * 1000.0);
+                    }
+                }
+                latencies
+            });
+
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(16));
+                push_frame(IncomingFrame::RawBgr(Vec::new()));
+            }
+            thread::sleep(Duration::from_millis(25));
+            running.store(false, Ordering::Relaxed);
+            FRAME_READY_CV.notify_one();
+            let lats = consumer.join().unwrap();
+            let avg = lats.iter().sum::<f32>() / lats.len().max(1) as f32;
+            let max = lats.iter().copied().fold(0.0_f32, f32::max);
+            println!("[vc_handoff {label}] n={} avg={avg:.2}ms max={max:.2}ms", lats.len());
+            if use_cv {
+                assert!(avg < 2.0, "condvar wakeup should be sub-2ms, got {avg:.2}ms");
+            }
+        }
+        set_condvar_wakeup(true);
+    }
 }

@@ -1,5 +1,6 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod adb;
+mod audio;
 mod diagnostics;
 mod discovery;
 mod flip;
@@ -49,7 +50,17 @@ pub fn run() {
             sender::sender_stats,
             sender::refresh_preview_channel,
             sender::set_preview_enabled,
-            sender::preview_frame_ack
+            sender::preview_frame_ack,
+            sender::set_low_latency_mode,
+            sender::set_rtsp_transport,
+            sender::sender_latency_stats,
+            audio::list_audio_devices,
+            audio::set_audio_enabled,
+            audio::set_audio_device,
+            audio::set_audio_volume,
+            audio::set_audio_muted,
+            audio::set_audio_delay_ms,
+            audio::audio_stats
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

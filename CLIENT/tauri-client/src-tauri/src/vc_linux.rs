@@ -125,6 +125,33 @@ fn resolve_device() -> Option<PathBuf> {
     loopback_devices().into_iter().next()
 }
 
+/// Marks the open loopback fd as close-on-exec.
+///
+/// The v4l crate opens the device with O_RDWR|O_NONBLOCK and no O_CLOEXEC, so
+/// every child process (adb for USB mode) inherits the camera fd. A leftover
+/// adb server then keeps the device busy and the next AWC start cannot use it.
+fn set_close_on_exec(path: &Path) {
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if fd <= 2 {
+            continue;
+        }
+        if std::fs::read_link(entry.path()).is_ok_and(|link| link == target) {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 fn start_cam(height: u32, width: u32) {
     println!("Cam loop started (linux)");
 
@@ -139,6 +166,7 @@ fn start_cam(height: u32, width: u32) {
             Some(path) => match Device::with_path(&path) {
                 Ok(dev) => {
                     println!("Using v4l2loopback device {}", path.display());
+                    set_close_on_exec(&path);
                     break dev;
                 }
                 Err(error) => {
@@ -165,18 +193,26 @@ fn start_cam(height: u32, width: u32) {
     // Use Output::format and Output::set_format explicitly to target
     // V4L2_BUF_TYPE_VIDEO_OUTPUT. This allows exclusive_caps=1 mode on
     // v4l2loopback without returning EINVAL.
-    let mut fmt =
-        Output::format(&dev).unwrap_or_else(|_| Format::new(width, height, FourCC::new(b"RGB3")));
-    fmt.width = width;
-    fmt.height = height;
-    fmt.fourcc = FourCC::new(b"RGB3");
-
-    let fmt = match Output::set_format(&dev, &fmt) {
-        Ok(fmt) => fmt,
-        Err(error) => {
-            eprintln!("Failed to set the loopback format to {width}x{height} RGB3: {error}");
-            CAM_RUNNING.store(false, Ordering::Relaxed);
+    //
+    // Another writer (an older AWC instance or ffmpeg) can hold the device for
+    // a moment, so EBUSY is retried instead of stopping the camera.
+    let fmt = loop {
+        if !CAM_RUNNING.load(Ordering::Relaxed) {
             return;
+        }
+        let mut fmt = Output::format(&dev)
+            .unwrap_or_else(|_| Format::new(width, height, FourCC::new(b"RGB3")));
+        fmt.width = width;
+        fmt.height = height;
+        fmt.fourcc = FourCC::new(b"RGB3");
+        match Output::set_format(&dev, &fmt) {
+            Ok(fmt) => break fmt,
+            Err(error) => {
+                eprintln!(
+                    "Waiting for the loopback device to be free (another program may use it): {error}"
+                );
+                thread::sleep(DEVICE_RETRY);
+            }
         }
     };
     println!("Linux vcam format in use:\n{}", fmt);

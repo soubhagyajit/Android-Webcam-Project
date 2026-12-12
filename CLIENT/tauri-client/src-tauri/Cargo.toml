@@ -35,3 +35,4 @@ mdns-sd = "0.21.7"
 default-net = "0.22"
 [target.'cfg(target_os = "linux")'.dependencies]
 v4l = "0.14"
+libc = "0.2"

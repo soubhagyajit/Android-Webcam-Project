@@ -315,6 +315,7 @@ dependencies = [
  "ffmpeg-sys-next",
  "futures-util",
  "image",
+ "libc",
  "mdns-sd",
  "reqwest 0.12.28",
  "serde",

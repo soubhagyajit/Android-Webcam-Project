@@ -198,15 +198,17 @@ The virtual webcam should appear automatically in supported video applications.
 
 ### Linux Setup
 
-AWC writes video to a `v4l2loopback` device. Load the module before you start AWC:
+Install the package:
 
 ```bash
-sudo modprobe v4l2loopback exclusive_caps=1 card_label="AWC Virtual Cam"
+sudo apt install ./AWC_1.0.7+3_amd64.deb
 ```
 
-AWC finds the loopback device automatically, even when it is not `/dev/video0`. If you have more than one loopback device, set `AWC_VIDEO_DEVICE=/dev/videoN` to pick one. The camera then appears as **AWC Virtual Cam** in OBS Studio, Zoom, Google Meet and other applications that read V4L2 devices.
+The package builds the `v4l2loopback` kernel module for your kernel with DKMS, loads it, and loads it again at every boot. You do not need extra packages, a manual `modprobe`, or a reboot.
 
-To load the module at every boot, add `v4l2loopback` to `/etc/modules-load.d/` with the options above.
+If the module build fails, install the kernel headers for your kernel and run `sudo dkms autoinstall`.
+
+The camera appears as **AWC Virtual Cam**. AWC finds it automatically, even when it is not `/dev/video0`. If you have more than one loopback device, set `AWC_VIDEO_DEVICE=/dev/videoN` to pick one. The camera then works in OBS Studio, Zoom, Google Meet and other applications that read V4L2 devices.
 
 ---
 

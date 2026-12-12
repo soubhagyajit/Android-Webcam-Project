@@ -37,7 +37,19 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["v4l2loopback-dkms", "ffmpeg", "adb"]
+        "depends": ["adb", "dkms", "kmod", "ffmpeg"],
+        "postInstallScript": "../../../packaging/linux/postinst",
+        "preRemoveScript": "../../../packaging/linux/prerm",
+        "files": {
+          "/usr/src/v4l2loopback-awc-0.15.4/COPYING": "../../../packaging/linux/v4l2loopback/COPYING",
+          "/usr/src/v4l2loopback-awc-0.15.4/Kbuild": "../../../packaging/linux/v4l2loopback/Kbuild",
+          "/usr/src/v4l2loopback-awc-0.15.4/Makefile": "../../../packaging/linux/v4l2loopback/Makefile",
+          "/usr/src/v4l2loopback-awc-0.15.4/README": "../../../packaging/linux/v4l2loopback/README",
+          "/usr/src/v4l2loopback-awc-0.15.4/dkms.conf": "../../../packaging/linux/v4l2loopback/dkms.conf",
+          "/usr/src/v4l2loopback-awc-0.15.4/v4l2loopback.c": "../../../packaging/linux/v4l2loopback/v4l2loopback.c",
+          "/usr/src/v4l2loopback-awc-0.15.4/v4l2loopback.h": "../../../packaging/linux/v4l2loopback/v4l2loopback.h",
+          "/usr/src/v4l2loopback-awc-0.15.4/v4l2loopback_formats.h": "../../../packaging/linux/v4l2loopback/v4l2loopback_formats.h"
+        }
       }
     },
     "license": "GPL-3.0",

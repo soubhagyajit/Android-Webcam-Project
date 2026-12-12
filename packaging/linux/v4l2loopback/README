@@ -1,0 +1,13 @@
+v4l2loopback 0.15.4
+===================
+
+A copy of the v4l2loopback kernel module source, bundled with AWC so the
+Debian package can build its virtual camera on the user's kernel.
+
+Source: https://github.com/v4l2loopback/v4l2loopback
+License: GPL-2.0-or-later (see COPYING)
+
+Changes against upstream:
+- dkms.conf: PACKAGE_NAME is "v4l2loopback-awc" and BUILT_MODULE_NAME is
+  "v4l2loopback", so this DKMS entry can live next to a distribution
+  v4l2loopback package without replacing it.

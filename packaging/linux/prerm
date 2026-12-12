@@ -1,0 +1,16 @@
+#!/bin/sh
+# Runs before the AWC .deb is removed. It drops the DKMS entry and the boot
+# configuration that the install script added.
+set -e
+
+DKMS_PACKAGE="v4l2loopback-awc"
+DKMS_VERSION="0.15.4"
+
+if command -v dkms >/dev/null 2>&1; then
+    dkms remove -m "$DKMS_PACKAGE" -v "$DKMS_VERSION" --all >/dev/null 2>&1 || true
+fi
+
+rm -f /etc/modules-load.d/awc-v4l2loopback.conf
+rm -f /etc/modprobe.d/awc-v4l2loopback.conf
+
+exit 0

@@ -135,6 +135,9 @@ function Home() {
   const activityBaseRef = useRef(null);
   const activityLastSentRef = useRef(0);
   const activityLeaseActiveRef = useRef(false);
+  // Some AWA versions do not implement /activity (404). The lease is only a
+  // battery optimisation, so the feed must still start without it.
+  const activityLeaseUnsupportedRef = useRef(false);
   const activityRequestRef = useRef(null);
   const phoneDisconnectingRef = useRef(false);
 
@@ -473,7 +476,12 @@ function Home() {
         }
         if (wanted && !feedActiveRef.current) {
           await requestActivityHeartbeat();
-          if (disposed || phoneDisconnectingRef.current || !activityLeaseActiveRef.current) return;
+          if (disposed || phoneDisconnectingRef.current) return;
+          if (!activityLeaseActiveRef.current) {
+            // A missing lease must not block the preview; the send path below
+            // reports its own errors.
+            logDiagnostic("activity-lease-unavailable", { proceeding: true });
+          }
         }
         feedTransitionRef.current = true;
         try {
@@ -715,6 +723,7 @@ function Home() {
         || `awc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       activityLastSentRef.current = 0;
       activityLeaseActiveRef.current = false;
+      activityLeaseUnsupportedRef.current = false;
 
       if (features.resolutions) {
         setResolutions(features.resolutions);
@@ -792,6 +801,8 @@ function Home() {
   };
 
   const requestActivityHeartbeat = async () => {
+    // The phone does not implement the lease; nothing to request.
+    if (activityLeaseUnsupportedRef.current) return;
     if (activityRequestRef.current) {
       await activityRequestRef.current;
       return;
@@ -811,6 +822,12 @@ function Home() {
     if (!base || !clientId) return;
     try {
       const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { timeoutMs: 2000 });
+      if (response.status === 404) {
+        activityLeaseUnsupportedRef.current = true;
+        activityLeaseActiveRef.current = true;
+        logDiagnostic("activity-lease-unsupported", { status: 404 });
+        return;
+      }
       if (!response.ok) throw new Error(`Activity endpoint returned HTTP ${response.status}`);
       activityLeaseActiveRef.current = true;
     } catch (error) {
@@ -823,7 +840,7 @@ function Home() {
     if (activityRequestRef.current) await activityRequestRef.current;
     const base = activityBaseRef.current;
     const clientId = activityClientIdRef.current;
-    if (base && clientId && activityLeaseActiveRef.current) {
+    if (base && clientId && activityLeaseActiveRef.current && !activityLeaseUnsupportedRef.current) {
       try {
         const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { method: "DELETE", timeoutMs: 2000 });
         if (!response.ok) throw new Error(`Activity release returned HTTP ${response.status}`);

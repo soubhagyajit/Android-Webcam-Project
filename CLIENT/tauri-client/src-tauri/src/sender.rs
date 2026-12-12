@@ -512,8 +512,10 @@ fn open_rtsp_stream(
 
     opts.set("rtsp_transport", "tcp");
 
-    // FIX 3: 3-second socket timeout (in microseconds) so FFmpeg breaks out on drop
-    opts.set("stimeout", "2000000");
+    // FIX 3: 2-second socket timeout (in microseconds) so FFmpeg breaks out on
+    // drop. FFmpeg 7 removed `stimeout` in favour of `timeout`; passing the old
+    // name makes avformat_open_input fail with "Option not found" on Linux.
+    opts.set("timeout", "2000000");
 
     let ictx = ff::format::input_with_dictionary(url, opts)?;
 

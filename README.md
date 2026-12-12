@@ -179,6 +179,19 @@ The system supports both USB and Wi-Fi connections, giving users flexibility bet
 4. Launch both applications and establish the connection.
 5. Select the Android Webcam virtual camera in your preferred video application.
 
+### USB Connection (Android)
+
+USB mode uses `adb` (Android Debug Bridge), so USB debugging must be on:
+
+1. Open **Settings → About phone** and tap **Build number** seven times. This turns on **Developer options**.
+2. Open **Settings → Developer options** and turn on **USB debugging**.
+3. Connect the phone with a USB cable. When the phone asks, allow the computer to use debugging.
+4. Check the device on the computer:
+   - **Linux:** run `adb devices`. The phone must show as `device`. If it shows `unauthorized`, accept the prompt on the phone. If it does not show at all, install the udev rules with `sudo apt install android-sdk-platform-tools-common` and reconnect the cable. The `adb` package is installed with AWC.
+   - **Windows:** AWC includes `adb`. If no device shows, install the USB driver for your phone.
+
+Wi-Fi mode does not need USB debugging.
+
 ---
 
 ## Using as a Virtual Webcam

@@ -12,22 +12,43 @@ pub struct Device {
 
 #[tauri::command]
 pub async fn adb_get_devices(handle: AppHandle) -> Vec<Device> {
-    let adb = get_file_path(&handle, "adb/adb.exe");
-    let output = Command::new(adb).arg("devices").output().await.expect("Failed to execute adb devices command");
-    // println!("ADB devices output: {:?}", output);
+    let adb = adb_binary(&handle);
+    let output = match Command::new(&adb).arg("devices").output().await {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!(
+                "Could not run {}: {error}. Install Android platform tools or add adb to PATH.",
+                adb.display()
+            );
+            return Vec::new();
+        }
+    };
     let output_str = String::from_utf8_lossy(&output.stdout);
-    // println!("ADB devices output string: {}", output_str);
     let mut devices = Vec::new();
     for line in output_str.lines().skip(1) {
-        if !line.trim().is_empty() {
-            let id = line.split_whitespace().next().unwrap_or("");
-            let output = Command::new(get_file_path(&handle, "adb/adb.exe")).args(["-s", id, "shell", "getprop", "ro.product.model"]).output().await.expect("Failed to execute adb shell command");
-            let model = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            println!("Device: {}, Model: {}", id, model);
-            devices.push(Device {id: id.to_string(), model });
+        // Skip daemon notices ("* daemon started ...") and entries that are not
+        // ready to use (offline, unauthorized, no permissions).
+        if line.trim().is_empty() || line.starts_with('*') || !line.contains('\t') {
+            continue;
         }
+        let mut fields = line.split_whitespace();
+        let id = fields.next().unwrap_or("");
+        let state = fields.next().unwrap_or("");
+        if id.is_empty() || !state.eq_ignore_ascii_case("device") {
+            continue;
+        }
+        let model = Command::new(&adb)
+            .args(["-s", id, "shell", "getprop", "ro.product.model"])
+            .output()
+            .await
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_else(|_| "Android device".to_string());
+        println!("Device: {}, Model: {}", id, model);
+        devices.push(Device {
+            id: id.to_string(),
+            model,
+        });
     }
-    // println!("ADB devices found: {:?}", devices);
     devices
 }
 
@@ -40,7 +61,7 @@ pub async fn adb_connect_device(
     // Non-blocking disconnect call
     adb_disconnect_device(&handle, &device_id, &device_model).await?;
 
-    let adb = get_file_path(&handle, "adb/adb.exe");
+    let adb = adb_binary(&handle);
 
     // Async execution for 8080 forward
     let output_8080 = Command::new(&adb)
@@ -73,7 +94,7 @@ pub async fn adb_disconnect_device(
     device_id: &str,
     device_model: &str,
 ) -> Result<String, String> {
-    let adb = get_file_path(handle, "adb/adb.exe");
+    let adb = adb_binary(handle);
 
     // Helper closure returning a Future
     let remove_port = |port: &'static str| {
@@ -110,7 +131,7 @@ pub async fn adb_disconnect_device(
 }
 
 pub fn adb_kill_server(handle: &AppHandle) {
-    let adb = get_file_path(handle, "adb/adb.exe");
+    let adb = adb_binary(handle);
     match std::process::Command::new(adb).arg("kill-server").output() {
         Ok(output) if output.status.success() => println!("ADB server stopped"),
         Ok(output) => eprintln!(
@@ -121,16 +142,31 @@ pub fn adb_kill_server(handle: &AppHandle) {
     }
 }
 
+/// Locates the adb executable.
+///
+/// Windows ships adb as a bundled resource. Linux (and macOS) users install adb
+/// with the platform tools package, so a bundled copy is used only when one was
+/// added to the resources; otherwise adb is taken from PATH.
+fn adb_binary(handle: &AppHandle) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        return get_file_path(handle, "adb/adb.exe");
+    }
+    let bundled = get_file_path(handle, "adb/adb");
+    if bundled.exists() {
+        bundled
+    } else {
+        PathBuf::from("adb")
+    }
+}
+
 fn get_file_path(handle: &AppHandle, file: &str) -> PathBuf {
     if cfg!(debug_assertions) {
         let base = env::current_exe().unwrap().parent().unwrap().to_path_buf();
-        // println!("Looking for: {}", base.display());
         return base.join(file);
     } else {
         handle
             .path()
             .resolve(file, BaseDirectory::Resource)
-            .unwrap()
+            .unwrap_or_else(|_| PathBuf::from(file))
     }
 }
-

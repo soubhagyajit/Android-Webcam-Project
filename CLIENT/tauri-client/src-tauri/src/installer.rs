@@ -24,6 +24,14 @@ const REQUIRED_FILES: &[&str] = &[
 #[tauri::command]
 pub async fn init_installer(handle: AppHandle) {
     println!("Installer code on Rust initiated!");
+
+    // Linux has no MSVC runtime or softcam driver to install. The virtual
+    // camera comes from the v4l2loopback kernel module, so only report whether
+    // a loopback device is available.
+    if cfg!(target_os = "linux") {
+        linux_setup(&handle);
+        return;
+    }
  
     //step - 1:
 
@@ -79,6 +87,26 @@ pub async fn init_installer(handle: AppHandle) {
 }
 
 // ------------ Helper functions ------------
+
+/// Reports whether a v4l2loopback device is ready. AWC itself waits for the
+/// device, so a missing module is a warning with the command that loads it.
+fn linux_setup(handle: &AppHandle) {
+    report(handle, "Checking v4l2loopback...", 20);
+    match crate::vc::loopback_devices().first() {
+        Some(node) => report(
+            handle,
+            &format!("Virtual camera device ready: {}", node.display()),
+            100,
+        ),
+        None => report(
+            handle,
+            "v4l2loopback is not loaded. Run: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"AWC Virtual Cam\"",
+            60,
+        ),
+    }
+    report(handle, "Exiting...", 100);
+    let _ = handle.emit("close-installer", true);
+}
 
 // returns a valid path
 fn get_file_path(handle: &AppHandle, file: &str) -> PathBuf {

@@ -1,9 +1,10 @@
-// vc_linux.rs — Pure virtual camera sink for Linux (v4l2loopback)
+// vc_linux.rs — Virtual camera sink for Linux using a v4l2loopback device.
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use v4l::video::Output;
 use v4l::{Device, Format, FourCC};
 use zune_jpeg::JpegDecoder;
@@ -20,12 +21,17 @@ pub enum IncomingFrame {
 
 static LATEST_FRAME: Mutex<Option<IncomingFrame>> = Mutex::new(None);
 
+/// How often the loop retries a loopback device that is not available yet.
+const DEVICE_RETRY: Duration = Duration::from_millis(500);
+
 pub fn is_cam_running() -> bool {
     CAM_RUNNING.load(Ordering::Relaxed)
 }
 
 #[tauri::command]
 pub fn cam_client_connected() -> bool {
+    // v4l2loopback does not tell the writer whether a reader opened the device,
+    // so report the virtual camera as connected while its loop is running.
     CAM_RUNNING.load(Ordering::Relaxed)
 }
 
@@ -78,23 +84,105 @@ pub fn init_cam(on: bool, height: u32, width: u32) {
     }
 }
 
+/// Returns every v4l2loopback video node found in /sys/class/video4linux.
+///
+/// Real capture devices live under /sys/devices/pci* or /sys/devices/platform*,
+/// while v4l2loopback creates virtual devices under /sys/devices/virtual. The
+/// sysfs check therefore finds the loopback device even when it is not
+/// /dev/video0 and no card_label was set.
+pub(crate) fn loopback_devices() -> Vec<PathBuf> {
+    let mut devices = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") else {
+        return devices;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let node = Path::new("/dev").join(&name);
+        let is_virtual = std::fs::canonicalize(entry.path())
+            .map(|real| real.to_string_lossy().contains("/devices/virtual/"))
+            .unwrap_or(false);
+        if is_virtual && node.exists() {
+            devices.push(node);
+        }
+    }
+    devices.sort();
+    devices
+}
+
+/// Picks the loopback device to write to. AWC_VIDEO_DEVICE overrides detection,
+/// which helps when more than one loopback device exists.
+fn resolve_device() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AWC_VIDEO_DEVICE") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Some(path);
+        }
+        eprintln!(
+            "AWC_VIDEO_DEVICE points to {}, which does not exist; falling back to auto-detection",
+            path.display()
+        );
+    }
+    loopback_devices().into_iter().next()
+}
+
 fn start_cam(height: u32, width: u32) {
     println!("Cam loop started (linux)");
 
-    let mut dev = Device::with_path("/dev/video0").expect("Failed to open v4l2loopback device");
+    // Open (or wait for) the loopback device without stopping the app. The
+    // module can be loaded after AWC starts, so a missing device is retried.
+    let mut warned = false;
+    let mut dev = loop {
+        if !CAM_RUNNING.load(Ordering::Relaxed) {
+            return;
+        }
+        match resolve_device() {
+            Some(path) => match Device::with_path(&path) {
+                Ok(dev) => {
+                    println!("Using v4l2loopback device {}", path.display());
+                    break dev;
+                }
+                Err(error) => {
+                    if !warned {
+                        eprintln!("Could not open {}: {error}", path.display());
+                        warned = true;
+                    }
+                }
+            },
+            None => {
+                if !warned {
+                    eprintln!(
+                        "No v4l2loopback device found. Load it with:\n  \
+                         sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"AWC Virtual Cam\"\n\
+                         If no video application is open, AWC keeps waiting for the device."
+                    );
+                    warned = true;
+                }
+            }
+        }
+        thread::sleep(DEVICE_RETRY);
+    };
 
-    // Use Output::format and Output::set_format explicitly to target V4L2_BUF_TYPE_VIDEO_OUTPUT.
-    // This allows exclusive_caps=1 mode on v4l2loopback without returning EINVAL.
+    // Use Output::format and Output::set_format explicitly to target
+    // V4L2_BUF_TYPE_VIDEO_OUTPUT. This allows exclusive_caps=1 mode on
+    // v4l2loopback without returning EINVAL.
     let mut fmt =
         Output::format(&dev).unwrap_or_else(|_| Format::new(width, height, FourCC::new(b"RGB3")));
     fmt.width = width;
     fmt.height = height;
     fmt.fourcc = FourCC::new(b"RGB3");
 
-    let fmt = Output::set_format(&dev, &fmt).expect("Failed to set format");
+    let fmt = match Output::set_format(&dev, &fmt) {
+        Ok(fmt) => fmt,
+        Err(error) => {
+            eprintln!("Failed to set the loopback format to {width}x{height} RGB3: {error}");
+            CAM_RUNNING.store(false, Ordering::Relaxed);
+            return;
+        }
+    };
     println!("Linux vcam format in use:\n{}", fmt);
 
     let mut rgb_frame = vec![0u8; (width * height * 3) as usize];
+    let mut last_write_error: Option<Instant> = None;
 
     while CAM_RUNNING.load(Ordering::Relaxed) {
         let frame = LATEST_FRAME.lock().unwrap().take();
@@ -123,7 +211,12 @@ fn start_cam(height: u32, width: u32) {
 
         crate::flip::flip_in_place(&mut rgb_frame, width as usize, height as usize);
         if let Err(e) = dev.write_all(&rgb_frame) {
-            eprintln!("Failed writing frame to v4l2loopback: {:?}", e);
+            // Log at most once every 2 seconds: a closed loopback device would
+            // otherwise flood the console at 30 fps.
+            if last_write_error.map_or(true, |at| at.elapsed() >= Duration::from_secs(2)) {
+                eprintln!("Failed writing frame to v4l2loopback: {e:?}");
+                last_write_error = Some(Instant::now());
+            }
         }
     }
 }

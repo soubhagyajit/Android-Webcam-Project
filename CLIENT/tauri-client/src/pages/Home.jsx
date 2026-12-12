@@ -1128,12 +1128,12 @@ function Home() {
                   setMode(e.target.value);
                 }}
                 id="connectionMode"
-                className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+                className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm text-slate-900 focus:ring-2 focus:ring-brand-500 outline-none transition-all"
               >
-                <option className="bg-white" value="usb">
+                <option className="bg-white text-slate-900" value="usb">
                   USB
                 </option>
-                <option className="" value="wifi">
+                <option className="bg-white text-slate-900" value="wifi">
                   WIFI
                 </option>
               </select>
@@ -1148,19 +1148,27 @@ function Home() {
                       onChange={(e) => {
                         handleDeviceSelect(e);
                       }}
-                      className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+                      className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm text-slate-900 focus:ring-2 focus:ring-brand-500 outline-none transition-all"
                     >
                       {devices.length > 0 ? (
                         <>
-                          <option value="">Select a device</option>
+                          <option className="bg-white text-slate-900" value="">
+                            Select a device
+                          </option>
                           {devices.map((device) => (
-                            <option key={device.id} value={device.id}>
+                            <option
+                              className="bg-white text-slate-900"
+                              key={device.id}
+                              value={device.id}
+                            >
                               {device.model}
                             </option>
                           ))}
                         </>
                       ) : (
-                        <option value="">No devices available</option>
+                        <option className="bg-white text-slate-900" value="">
+                          No devices available
+                        </option>
                       )}
                     </select>
                     <button
@@ -1391,10 +1399,10 @@ function Home() {
                       `${e.target.value}`,
                     )
                   }
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-300 outline-none focus:ring-1 focus:ring-brand-500"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-900 outline-none focus:ring-1 focus:ring-brand-500"
                 >
                   {resolutions.map((res) => (
-                    <option key={res} value={res}>
+                    <option className="bg-white text-slate-900" key={res} value={res}>
                       {res}
                     </option>
                   ))}
@@ -1416,14 +1424,14 @@ function Home() {
                         "focusMode",
                       );
                     }}
-                    className="bg-transparent text-[10px] text-brand-400 font-bold outline-none cursor-pointer"
+                    className="bg-transparent text-[10px] text-slate-900 font-bold outline-none cursor-pointer"
                   >
-                    <option value="0" className="bg-slate-900">
+                    <option value="0" className="bg-white text-slate-900">
                       AUTO
                     </option>
                     <option
                       value="1"
-                      className="bg-slate-900"
+                      className="bg-white text-slate-900"
                       disabled={!manualFocus}
                     >
                       MANUAL

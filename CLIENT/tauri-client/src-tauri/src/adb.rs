@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf};
+use std::{env, path::PathBuf, sync::Mutex};
 use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Manager};
@@ -9,6 +9,13 @@ pub struct Device {
     id: String,
     model: String,
 }
+
+/// The extra USB forward that `adb_forward_port` made, if any.
+///
+/// It is kept here so the rule can be removed again when the phone
+/// disconnects. The 8080 and 8554 rules are always removed by
+/// `adb_disconnect_device`.
+static EXTRA_FORWARD: Mutex<Option<(String, u16)>> = Mutex::new(None);
 
 #[tauri::command]
 pub async fn adb_get_devices(handle: AppHandle) -> Vec<Device> {
@@ -108,6 +115,9 @@ pub async fn adb_forward_port(
         .await
         .map_err(|e| format!("Failed to run adb forward for port {port}: {e}"))?;
     if output.status.success() {
+        if let Ok(mut slot) = EXTRA_FORWARD.lock() {
+            *slot = Some((device_id, port));
+        }
         Ok(format!("USB port {port} is ready"))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -116,6 +126,41 @@ pub async fn adb_forward_port(
             stderr.trim()
         ))
     }
+}
+
+/// Removes the extra USB forward made by `adb_forward_port`.
+///
+/// A missing rule counts as done, because adb drops the rules when the
+/// phone is unplugged.
+async fn remove_extra_forward(handle: &AppHandle) -> Result<(), String> {
+    let entry = EXTRA_FORWARD
+        .lock()
+        .map(|mut slot| slot.take())
+        .unwrap_or(None);
+    let Some((device_id, port)) = entry else {
+        return Ok(());
+    };
+    let adb = adb_binary(handle);
+    let spec = format!("tcp:{port}");
+    let output = Command::new(&adb)
+        .args(["-s", &device_id, "forward", "--remove", &spec])
+        .output()
+        .await
+        .map_err(|e| format!("Could not remove USB port {port}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("not found") {
+        Ok(())
+    } else {
+        Err(format!("Could not remove USB port {port}: {}", stderr.trim()))
+    }
+}
+
+#[tauri::command]
+pub async fn adb_remove_forward(handle: AppHandle) -> Result<(), String> {
+    remove_extra_forward(&handle).await
 }
 
 pub async fn adb_disconnect_device(
@@ -151,6 +196,11 @@ pub async fn adb_disconnect_device(
 
     // Run both port removal commands concurrently with tokio::join!
     let (res_8080, res_8554) = tokio::join!(remove_port("tcp:8080"), remove_port("tcp:8554"));
+
+    // Drop the port forwarded from the phone's /features answer too.
+    if let Err(error) = remove_extra_forward(handle).await {
+        eprintln!("{error}");
+    }
 
     match (res_8080, res_8554) {
         (Ok(_), Ok(_)) => Ok(format!("Device {} is disconnected", device_model)),

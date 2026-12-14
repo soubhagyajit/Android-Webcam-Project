@@ -800,6 +800,11 @@ function Home() {
       syncFeaturesInterval.current = null;
     }
 
+    // Drop the RTSP port that this session forwarded over USB.
+    await invoke("adb_remove_forward").catch((error) => {
+      console.warn("Could not remove the USB port forward:", error);
+    });
+
     try {
       await invoke("stop_sender");
       await waitForSenderShutdown();

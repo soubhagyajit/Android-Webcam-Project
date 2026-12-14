@@ -146,14 +146,44 @@ fn current_cpu_snapshot() -> Option<CpuSnapshot> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn current_cpu_snapshot() -> Option<CpuSnapshot> { None }
 
+/// Ranks a thermal zone by how likely it reports the CPU package.
+///
+/// The first zone is often `acpitz`, which shows the case, not the CPU, so
+/// the zone name matters more than the order in /sys/class/thermal.
+#[cfg(target_os = "linux")]
+fn thermal_zone_score(kind: &str) -> u8 {
+    let kind = kind.trim().to_ascii_lowercase();
+    if kind == "x86_pkg_temp" || kind == "coretemp" || kind == "cpu_thermal" {
+        3
+    } else if kind.contains("cpu") || kind.contains("pkg") || kind.contains("soc") {
+        2
+    } else if kind == "acpitz" || kind.starts_with("int3400") {
+        // Reported last: these are case and controller sensors.
+        0
+    } else {
+        1
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn client_temperature_c() -> Option<f32> {
     let zones = std::fs::read_dir("/sys/class/thermal").ok()?;
-    zones.filter_map(Result::ok).filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join("temp")).ok())
-        .filter_map(|raw| raw.trim().parse::<f32>().ok())
-        .map(|value| if value.abs() > 1000.0 { value / 1000.0 } else { value })
-        .find(|value| (0.0..=150.0).contains(value))
+    let mut readings: Vec<(u8, f32)> = zones
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
+        .filter_map(|entry| {
+            let raw = std::fs::read_to_string(entry.path().join("temp")).ok()?;
+            let value: f32 = raw.trim().parse().ok()?;
+            let value = if value.abs() > 1000.0 { value / 1000.0 } else { value };
+            if !(0.0..=150.0).contains(&value) {
+                return None;
+            }
+            let kind = std::fs::read_to_string(entry.path().join("type")).unwrap_or_default();
+            Some((thermal_zone_score(&kind), value))
+        })
+        .collect();
+    readings.sort_by(|a, b| b.0.cmp(&a.0));
+    readings.first().map(|(_, value)| *value)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -689,7 +689,8 @@ function Home() {
       const isRtsp = String(features.stream_protocol || "").toUpperCase().includes("RTSP");
 
       if (isRtsp) {
-        const selectedRtspPort = features.rtsp_port || Number(rtspPort) || 8554;
+        // A port that arrives as text would break the Rust call, so force a number.
+        const selectedRtspPort = Number(features.rtsp_port) || Number(rtspPort) || 8554;
         setStreamProtocol("rtsp");
         setRtspPort(String(selectedRtspPort));
         if (mode === "usb") {

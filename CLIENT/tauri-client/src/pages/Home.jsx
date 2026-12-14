@@ -16,6 +16,8 @@ function Home() {
   const [mode, setMode] = useState("usb");
   const [phoneIP, setPhoneIP] = useState("127.0.0.1");
   const [usbDeviceId, setUsbDeviceId] = useState("");
+  // True when the phone app has no /stats endpoint (it answers 404).
+  const [phoneStatsMissing, setPhoneStatsMissing] = useState(false);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [flipH, setFlipH] = useState(false);
   const [flipV, setFlipV] = useState(false);
@@ -1087,6 +1089,7 @@ function Home() {
         client_fps: null,
         client_rx_mbps: null,
       });
+      setPhoneStatsMissing(false);
       return;
     }
 
@@ -1096,12 +1099,18 @@ function Home() {
       if (disposed || inFlight) return;
       inFlight = true;
       const base = activityBaseRef.current || serverURL;
-      const [phoneStats, clientStats] = await Promise.all([
+      const [phoneResult, clientStats] = await Promise.all([
         fetchUrl(`${base}/stats`, { timeoutMs: 1500 })
-          .then((response) => response.ok ? response.json() : null)
+          .then((response) => response.ok
+            ? response.json().then((data) => ({ answered: true, data }))
+            : { answered: false, data: null })
           .catch(() => null),
         invoke("sender_stats").catch(() => null),
       ]);
+      const phoneStats = phoneResult?.data ?? null;
+      // A phone app without /stats sends five dashes otherwise, so show one
+      // short note instead. A network error leaves the old state alone.
+      if (phoneResult) setPhoneStatsMissing(!phoneResult.answered);
       if (!disposed) {
         setStats({
           mobile_cpu_percent: phoneStats?.mobile_cpu_percent ?? null,
@@ -1681,16 +1690,22 @@ function Home() {
               <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-800 pt-3 text-[11px]">
                 <div className="col-span-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Live stats</div>
                 <div className="space-y-1">
-                  <div className="font-semibold text-slate-300 flex justify-between">Phone <span className="flex" ><svg aria-label={stats.mobile_is_charging ? "Charging" : "Not charging"} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
+                  <div className="font-semibold text-slate-300 flex justify-between">Phone {!phoneStatsMissing && <span className="flex" ><svg aria-label={stats.mobile_is_charging ? "Charging" : "Not charging"} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
                     <rect x="1" y="2" width="22" height="12" rx="2" stroke="currentColor" strokeWidth="1.5" />
                     <rect x="3" y="4" width={`${Math.max(0, Math.min(100, Number(stats.mobile_battery_level_percent) || 0)) * 0.18}`} height="8" rx="1" fill={stats.mobile_is_charging ? "#34d399" : "currentColor"} />
                     <path d="M24.5 5.5v5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                     {stats.mobile_is_charging && <path d="m12 3.5-3 5h2.5l-.5 4 4-5.5h-2.7L14 3.5z" fill="#020617" />}
-                  </svg>{formatStat(stats.mobile_battery_level_percent, "%", 0)}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Battery temp</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Send</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
+                  </svg>{formatStat(stats.mobile_battery_level_percent, "%", 0)}</span>}</div>
+                  {phoneStatsMissing ? (
+                    <div className="text-slate-500">This phone app sends no stats</div>
+                  ) : (
+                    <>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">Battery temp</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">Send</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
+                    </>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <div className="font-semibold text-slate-300">Client</div>

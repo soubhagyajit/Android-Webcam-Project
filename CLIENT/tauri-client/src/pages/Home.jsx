@@ -692,14 +692,27 @@ function Home() {
         const selectedRtspPort = features.rtsp_port || Number(rtspPort) || 8554;
         setStreamProtocol("rtsp");
         setRtspPort(String(selectedRtspPort));
-        if (mode === "usb" && usbDeviceId) {
-          // Forward exactly the port the phone reports, not only 8554.
-          await invoke("adb_forward_port", {
-            deviceId: usbDeviceId,
-            port: selectedRtspPort,
-          }).catch((error) => {
-            console.warn(`Could not forward RTSP port ${selectedRtspPort} over USB:`, error);
-          });
+        if (mode === "usb") {
+          // Forward exactly the port the phone reports, not only 8554. The id
+          // is empty when the user never picked a device, so ask adb once.
+          let deviceId = usbDeviceId;
+          if (!deviceId) {
+            try {
+              const attached = await invoke("adb_get_devices");
+              deviceId = attached?.[0]?.id || "";
+              if (deviceId) setUsbDeviceId(deviceId);
+            } catch (error) {
+              console.warn("Could not list USB devices:", error);
+            }
+          }
+          if (deviceId) {
+            await invoke("adb_forward_port", {
+              deviceId,
+              port: selectedRtspPort,
+            }).catch((error) => {
+              console.warn(`Could not forward RTSP port ${selectedRtspPort} over USB:`, error);
+            });
+          }
         }
         targetUrl = `rtsp://${phoneIP}:${selectedRtspPort}/awa`;
       }

@@ -65,7 +65,7 @@ fn decode_to_rgb(jpeg_bytes: &[u8], width: u32, height: u32, out: &mut [u8]) -> 
 }
 
 #[tauri::command]
-pub fn init_cam(on: bool, height: u32, width: u32) {
+pub async fn init_cam(on: bool, height: u32, width: u32) {
     println!("Cam Init {}", on);
     if on {
         if CAM_RUNNING.load(Ordering::Relaxed) {
@@ -78,8 +78,13 @@ pub fn init_cam(on: bool, height: u32, width: u32) {
         *CAM_THREAD.lock().unwrap() = Some(handle);
     } else {
         CAM_RUNNING.store(false, Ordering::Relaxed);
-        if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
-            let _ = handle.join();
+        // Take the handle out of the lock first, then wait for the loop to
+        // finish off the UI thread: it can be inside a blocking device write
+        // or a retry sleep, and joining it here froze the window on Stop and
+        // on every resolution change.
+        let handle = CAM_THREAD.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let _ = tauri::async_runtime::spawn_blocking(move || handle.join()).await;
         }
     }
 }

@@ -290,6 +290,39 @@ pub fn set_preview_enabled(enabled: bool) {
     refresh_preview_channel();
 }
 
+/// The preview is a small element in the window, so encoding the full frame
+/// only wasted CPU and memory. The virtual camera still gets full size.
+const PREVIEW_MAX_WIDTH: u32 = 640;
+
+/// Converts a BGR frame to RGB and shrinks it in one pass.
+///
+/// Sampling every n-th pixel is enough for a 640 px preview and much cheaper
+/// than converting the full frame and then resizing it.
+fn preview_rgb(bgr: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    if width <= PREVIEW_MAX_WIDTH {
+        let mut rgb = Vec::with_capacity(bgr.len());
+        for chunk in bgr.chunks_exact(3) {
+            rgb.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+        }
+        return (rgb, width, height);
+    }
+
+    let out_width = PREVIEW_MAX_WIDTH;
+    let out_height = ((height as u64 * PREVIEW_MAX_WIDTH as u64 / width as u64).max(1)) as u32;
+    let mut rgb = Vec::with_capacity((out_width * out_height * 3) as usize);
+    for y in 0..out_height {
+        let src_y = (y as u64 * height as u64 / out_height as u64) as u32;
+        for x in 0..out_width {
+            let src_x = (x as u64 * width as u64 / out_width as u64) as u32;
+            let index = ((src_y * width + src_x) * 3) as usize;
+            if let Some(pixel) = bgr.get(index..index + 3) {
+                rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            }
+        }
+    }
+    (rgb, out_width, out_height)
+}
+
 fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame> {
     let (tx, rx) = sync_channel::<UiFrame>(1);
 
@@ -305,12 +338,10 @@ fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame>
                 continue;
             }
 
-            let mut rgb_bytes = frame.bgr_data;
-            for chunk in rgb_bytes.chunks_exact_mut(3) {
-                chunk.swap(0, 2);
-            }
+            let (rgb_bytes, width, height) =
+                preview_rgb(&frame.bgr_data, frame.width, frame.height);
 
-            if let Some(img_buffer) = RgbImage::from_raw(frame.width, frame.height, rgb_bytes) {
+            if let Some(img_buffer) = RgbImage::from_raw(width, height, rgb_bytes) {
                 let mut jpeg_bytes = Cursor::new(Vec::new());
                 if img_buffer
                     .write_to(&mut jpeg_bytes, ImageFormat::Jpeg)

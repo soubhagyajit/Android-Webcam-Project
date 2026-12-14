@@ -678,7 +678,15 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
     let mut use_hw = HW_DECODE_ENABLED.load(Ordering::Relaxed)
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
-    let mut sws_ctx: Option<ff::software::scaling::Context> = None;
+    // The converter is tied to one input format and size, so it is rebuilt
+    // when the phone changes either of them mid-stream.
+    struct Scaler {
+        context: ff::software::scaling::Context,
+        format: ff::format::Pixel,
+        width: u32,
+        height: u32,
+    }
+    let mut sws_ctx: Option<Scaler> = None;
     let ui_tx = spawn_ui_encoder(on_frame);
     // Set when the loop ends for a reason other than the user pressing Stop.
     let mut final_reason: Option<String> = None;
@@ -780,7 +788,16 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
 
                 let (width, height) = (source_frame.width(), source_frame.height());
 
-                if sws_ctx.is_none() {
+                let needs_scaler = match &sws_ctx {
+                    Some(scaler) => {
+                        scaler.format != source_frame.format()
+                            || scaler.width != width
+                            || scaler.height != height
+                    }
+                    None => true,
+                };
+
+                if needs_scaler {
                     match ff::software::scaling::Context::get(
                         source_frame.format(),
                         width,
@@ -790,7 +807,19 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                         height,
                         ff::software::scaling::Flags::BILINEAR,
                     ) {
-                        Ok(context) => sws_ctx = Some(context),
+                        Ok(context) => {
+                            if sws_ctx.is_some() {
+                                println!(
+                                    "sender: frame size changed to {width}x{height}; rebuilding the converter"
+                                );
+                            }
+                            sws_ctx = Some(Scaler {
+                                context,
+                                format: source_frame.format(),
+                                width,
+                                height,
+                            });
+                        }
                         Err(error) => {
                             println!("sender: could not set up frame conversion: {error}");
                             final_reason =
@@ -804,6 +833,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 if let Err(error) = sws_ctx
                     .as_mut()
                     .unwrap()
+                    .context
                     .run(source_frame, &mut bgr_frame)
                 {
                     println!("sender: frame conversion failed: {error}");

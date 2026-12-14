@@ -442,14 +442,20 @@ unsafe extern "C" fn get_hw_format(
 
 fn hwaccel_name(hwaccel_type: ffi::AVHWDeviceType) -> &'static str {
     match hwaccel_type {
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => "VAAPI",
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA => "NVIDIA NVDEC/CUDA",
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => "D3D11VA",
         _ => "hardware",
     }
 }
 
+/// Attaches a hardware decoder to a context that is not open yet.
+///
+/// The context must be configured before `decoder().video()` opens the codec:
+/// FFmpeg reads `hw_device_ctx` and `get_format` during `avcodec_open2`, so
+/// setting them afterwards has no effect.
 unsafe fn try_attach_hw(
-    decoder: &mut ff::decoder::Video,
+    context: &mut ff::codec::context::Context,
     decoder_codec: &ff::Codec,
     hwaccel_type: ffi::AVHWDeviceType,
 ) -> Result<(), String> {
@@ -502,7 +508,7 @@ unsafe fn try_attach_hw(
     }
 
     HW_PIX_FMT = fmt;
-    let ctx_ptr = decoder.as_mut_ptr();
+    let ctx_ptr = context.as_mut_ptr();
     (*ctx_ptr).hw_device_ctx = hw_device_ref;
     (*ctx_ptr).get_format = Some(get_hw_format);
     Ok(())
@@ -555,26 +561,30 @@ fn open_rtsp_stream(
         fatal: true,
     })?;
 
-    let context = ff::codec::context::Context::from_parameters(codec_params).map_err(|error| {
+    let mut context = ff::codec::context::Context::from_parameters(codec_params).map_err(|error| {
         RtspOpenError {
             message: format!("could not read the phone video parameters: {error}"),
             fatal: true,
         }
     })?;
-    let mut decoder = context.decoder().video().map_err(|error| RtspOpenError {
-        message: format!("could not open the video decoder: {error}"),
-        fatal: true,
-    })?;
+
+    // Linux laptops usually expose VAAPI; NVIDIA uses CUDA. Windows keeps the
+    // D3D11 path. The decoder must be configured before it is opened below.
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+    ];
+    #[cfg(not(target_os = "linux"))]
+    let candidates = [
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+    ];
 
     let mut active_hwaccel = None;
     if *use_hw {
-        // Prefer NVIDIA's dedicated decoder where FFmpeg was built with nvcodec.
-        // Keep D3D11VA as a fallback for other GPUs and builds without NVDEC.
-        for hwaccel_type in [
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
-        ] {
-            match unsafe { try_attach_hw(&mut decoder, &decoder_codec, hwaccel_type) } {
+        for hwaccel_type in candidates {
+            match unsafe { try_attach_hw(&mut context, &decoder_codec, hwaccel_type) } {
                 Ok(()) => {
                     active_hwaccel = Some(hwaccel_type);
                     break;
@@ -587,6 +597,11 @@ fn open_rtsp_stream(
             *use_hw = false;
         }
     }
+
+    let decoder = context.decoder().video().map_err(|error| RtspOpenError {
+        message: format!("could not open the video decoder: {error}"),
+        fatal: true,
+    })?;
 
     Ok((ictx, video_stream_index, decoder, active_hwaccel))
 }

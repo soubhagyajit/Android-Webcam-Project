@@ -37,7 +37,7 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["adb", "dkms", "kmod", "ffmpeg", "libayatana-appindicator3-1"],
+        "depends": ["adb", "dkms", "kmod", "ffmpeg"],
         "postInstallScript": "../../../packaging/linux/postinst",
         "preRemoveScript": "../../../packaging/linux/prerm",
         "files": {

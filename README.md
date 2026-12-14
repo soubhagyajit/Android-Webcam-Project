@@ -18,6 +18,7 @@ A free, open-source webcam solution featuring high-resolution video streaming, U
 
 ![Android](https://img.shields.io/badge/Android-AWA-3DDC84?logo=android&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows%2010%20%7C%2011-AWC-0078D4?logo=windows&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-AWC-FCC624?logo=linux&logoColor=black)
 ![License](https://img.shields.io/github/license/soubhagyajit/Android-Webcam-Project)
 ![GitHub Stars](https://img.shields.io/github/stars/soubhagyajit/Android-Webcam-Project?style=social)
 
@@ -69,7 +70,7 @@ The mobile application turns your Android phone into a high-quality video stream
 ### AWC
 **Android Webcam Client**
 
-💻 Desktop · Windows
+💻 Desktop · Windows · Linux
 
 The desktop client connects to your phone and provides a virtual webcam device for your favourite applications.
 
@@ -109,9 +110,9 @@ The system supports both USB and Wi-Fi connections, giving users flexibility bet
 | Component | Technology | Platform |
 |:---|:---|:---|
 | AWA – Mobile App | Kotlin | Android |
-| AWC – Desktop Client | Tauri | Windows |
+| AWC – Desktop Client | Tauri | Windows, Linux |
 | Video Streaming | H.264 / RTSP, MJPEG | USB / Wi-Fi |
-| Virtual Webcam | Softcam | Windows |
+| Virtual Webcam | Softcam (Windows), v4l2loopback (Linux) | Windows, Linux |
 
 ## Features
 
@@ -164,11 +165,11 @@ The system supports both USB and Wi-Fi connections, giving users flexibility bet
 
 | Requirement | Minimum |
 |:---|:---|
-| Desktop OS | Windows 10 or newer |
+| Desktop OS | Windows 10 or newer, or Linux with v4l2loopback |
 | Mobile OS | Android 8.0 or newer |
 | Mobile Device | Android phone with a compatible camera |
 
-**Coming to:** Linux (development in progress) and macOS (planned).
+**Coming to:** macOS (planned).
 
 ### Getting Started
 
@@ -177,6 +178,19 @@ The system supports both USB and Wi-Fi connections, giving users flexibility bet
 3. Connect both your phone and computer to same Wi-Fi or use a USB cable.
 4. Launch both applications and establish the connection.
 5. Select the Android Webcam virtual camera in your preferred video application.
+
+### USB Connection (Android)
+
+USB mode uses `adb` (Android Debug Bridge), so USB debugging must be on:
+
+1. Open **Settings → About phone** and tap **Build number** seven times. This turns on **Developer options**.
+2. Open **Settings → Developer options** and turn on **USB debugging**.
+3. Connect the phone with a USB cable. When the phone asks, allow the computer to use debugging.
+4. Check the device on the computer:
+   - **Linux:** run `adb devices`. The phone must show as `device`. If it shows `unauthorized`, accept the prompt on the phone. If it does not show at all, install the udev rules with `sudo apt install android-sdk-platform-tools-common` and reconnect the cable. The `adb` package is installed with AWC.
+   - **Windows:** AWC includes `adb`. If no device shows, install the USB driver for your phone.
+
+Wi-Fi mode does not need USB debugging.
 
 ---
 
@@ -194,6 +208,20 @@ AWC creates a virtual webcam device that can be selected in applications such as
 ### Windows Setup
 
 The virtual webcam should appear automatically in supported video applications.
+
+### Linux Setup
+
+Install the package:
+
+```bash
+sudo apt install ./AWC_1.0.7+3_amd64.deb
+```
+
+The package builds the `v4l2loopback` kernel module for your kernel with DKMS, loads it, and loads it again at every boot. You do not need extra packages, a manual `modprobe`, or a reboot.
+
+If the module build fails, install the kernel headers for your kernel and run `sudo dkms autoinstall`.
+
+The camera appears as **AWC Virtual Cam**. AWC finds it automatically, even when it is not `/dev/video0`. If you have more than one loopback device, set `AWC_VIDEO_DEVICE=/dev/videoN` to pick one. The camera then works in OBS Studio, Zoom, Google Meet and other applications that read V4L2 devices.
 
 ---
 
@@ -222,6 +250,16 @@ Change the resolution through the mobile application settings or the relevant co
 - Node.js and Yarn – for the desktop frontend.
 - Rust toolchain – for Tauri development.
 - Visual Studio C++ Build Tools – for Windows desktop builds.
+- On Linux, the WebKitGTK, GTK, FFmpeg and Clang development packages:
+
+  ```bash
+  sudo apt install build-essential pkg-config libssl-dev \
+    libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+    libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
+    libswresample-dev libswscale-dev libv4l-dev v4l2loopback-dkms clang libclang-dev
+  ```
+
+  `libclang` is required by `ffmpeg-sys-next` and `v4l2-sys-mit` to generate bindings. If Cargo cannot find it, set `LIBCLANG_PATH` to the folder that holds `libclang.so`.
 - On Windows, [vcpkg](https://learn.microsoft.com/vcpkg/get_started/overview) with the FFmpeg development package (headers and import libraries):
 
   ```powershell
@@ -258,8 +296,17 @@ cd CLIENT/tauri-client
 # Install dependencies
 yarn install
 
-# Build the Windows application
+# Build the application
 yarn tauri build
+```
+
+On Linux, build the Debian package (or use `--bundles appimage`):
+
+```bash
+cd CLIENT/tauri-client
+
+yarn install
+yarn tauri build --bundles deb
 ```
 
 ### Build AWA – Android App
@@ -311,7 +358,7 @@ Open the Android project in Android Studio, configure the Android SDK and requir
 > [!NOTE]
 > **Help bring Android Webcam Project to Apple platforms!**
 >
-> Android Webcam Project currently supports Android and Windows. Expanding to iOS and macOS is one of the project's ambitions.
+> Android Webcam Project currently supports Android, Windows and Linux. Expanding to iOS and macOS is one of the project's ambitions.
 >
 > Apple development requires access to macOS hardware for building, testing and maintaining the applications.
 >

@@ -15,6 +15,7 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useState } from "react";
 import { Webview } from "@tauri-apps/api/webview";
 import { load } from "@tauri-apps/plugin-store";
+import { invoke } from "@tauri-apps/api/core";
 
 function App() {
   const [isFirstRun, setIsFirstRun] = useState(null);
@@ -107,6 +108,27 @@ function App() {
     if (getCurrentWindow().label !== "main") return;
 
     setupMenu();
+
+    // Keep the feed alive when the window is closed, but only when the tray
+    // icon exists to reopen it.
+    const mainWindow = getCurrentWindow();
+    let unlistenClose = null;
+    mainWindow
+      .onCloseRequested(async (event) => {
+        let trayAvailable = false;
+        try {
+          trayAvailable = await invoke("tray_available");
+        } catch (error) {
+          console.warn("Could not check the tray icon:", error);
+        }
+        if (!trayAvailable) return;
+        event.preventDefault();
+        await mainWindow.hide();
+      })
+      .then((unlisten) => {
+        unlistenClose = unlisten;
+      });
+
     const initStore = async () => {
       const store = await load("settings.json", { autoSave: false });
       const value = await store.get("isFirstRun")
@@ -126,6 +148,10 @@ function App() {
     };
 
     initStore();
+
+    return () => {
+      if (unlistenClose) unlistenClose();
+    };
   }, []);
 
   // weird tauri problem, you have to reapply menu after focus changed, because the event listeners transfers to the new window

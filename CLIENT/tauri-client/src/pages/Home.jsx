@@ -15,6 +15,9 @@ function Home() {
   // connection settings
   const [mode, setMode] = useState("usb");
   const [phoneIP, setPhoneIP] = useState("127.0.0.1");
+  const [usbDeviceId, setUsbDeviceId] = useState("");
+  // True when the phone app has no /stats endpoint (it answers 404).
+  const [phoneStatsMissing, setPhoneStatsMissing] = useState(false);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [flipH, setFlipH] = useState(false);
   const [flipV, setFlipV] = useState(false);
@@ -135,6 +138,9 @@ function Home() {
   const activityBaseRef = useRef(null);
   const activityLastSentRef = useRef(0);
   const activityLeaseActiveRef = useRef(false);
+  // Some AWA versions do not implement /activity (404). The lease is only a
+  // battery optimisation, so the feed must still start without it.
+  const activityLeaseUnsupportedRef = useRef(false);
   const activityRequestRef = useRef(null);
   const phoneDisconnectingRef = useRef(false);
 
@@ -473,7 +479,12 @@ function Home() {
         }
         if (wanted && !feedActiveRef.current) {
           await requestActivityHeartbeat();
-          if (disposed || phoneDisconnectingRef.current || !activityLeaseActiveRef.current) return;
+          if (disposed || phoneDisconnectingRef.current) return;
+          if (!activityLeaseActiveRef.current) {
+            // A missing lease must not block the preview; the send path below
+            // reports its own errors.
+            logDiagnostic("activity-lease-unavailable", { proceeding: true });
+          }
         }
         feedTransitionRef.current = true;
         try {
@@ -541,6 +552,7 @@ function Home() {
       deviceId: device.id,
       deviceModel: device.model,
     });
+    setUsbDeviceId(device.id);
     showToast(res, false);
     setDevicesLoading(false);
   };
@@ -679,9 +691,32 @@ function Home() {
       const isRtsp = String(features.stream_protocol || "").toUpperCase().includes("RTSP");
 
       if (isRtsp) {
-        const selectedRtspPort = features.rtsp_port || Number(rtspPort) || 8554;
+        // A port that arrives as text would break the Rust call, so force a number.
+        const selectedRtspPort = Number(features.rtsp_port) || Number(rtspPort) || 8554;
         setStreamProtocol("rtsp");
         setRtspPort(String(selectedRtspPort));
+        if (mode === "usb") {
+          // Forward exactly the port the phone reports, not only 8554. The id
+          // is empty when the user never picked a device, so ask adb once.
+          let deviceId = usbDeviceId;
+          if (!deviceId) {
+            try {
+              const attached = await invoke("adb_get_devices");
+              deviceId = attached?.[0]?.id || "";
+              if (deviceId) setUsbDeviceId(deviceId);
+            } catch (error) {
+              console.warn("Could not list USB devices:", error);
+            }
+          }
+          if (deviceId) {
+            await invoke("adb_forward_port", {
+              deviceId,
+              port: selectedRtspPort,
+            }).catch((error) => {
+              console.warn(`Could not forward RTSP port ${selectedRtspPort} over USB:`, error);
+            });
+          }
+        }
         targetUrl = `rtsp://${phoneIP}:${selectedRtspPort}/awa`;
       }
 
@@ -715,6 +750,7 @@ function Home() {
         || `awc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       activityLastSentRef.current = 0;
       activityLeaseActiveRef.current = false;
+      activityLeaseUnsupportedRef.current = false;
 
       if (features.resolutions) {
         setResolutions(features.resolutions);
@@ -766,6 +802,11 @@ function Home() {
       syncFeaturesInterval.current = null;
     }
 
+    // Drop the RTSP port that this session forwarded over USB.
+    await invoke("adb_remove_forward").catch((error) => {
+      console.warn("Could not remove the USB port forward:", error);
+    });
+
     try {
       await invoke("stop_sender");
       await waitForSenderShutdown();
@@ -792,6 +833,8 @@ function Home() {
   };
 
   const requestActivityHeartbeat = async () => {
+    // The phone does not implement the lease; nothing to request.
+    if (activityLeaseUnsupportedRef.current) return;
     if (activityRequestRef.current) {
       await activityRequestRef.current;
       return;
@@ -811,6 +854,12 @@ function Home() {
     if (!base || !clientId) return;
     try {
       const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { timeoutMs: 2000 });
+      if (response.status === 404) {
+        activityLeaseUnsupportedRef.current = true;
+        activityLeaseActiveRef.current = true;
+        logDiagnostic("activity-lease-unsupported", { status: 404 });
+        return;
+      }
       if (!response.ok) throw new Error(`Activity endpoint returned HTTP ${response.status}`);
       activityLeaseActiveRef.current = true;
     } catch (error) {
@@ -823,7 +872,7 @@ function Home() {
     if (activityRequestRef.current) await activityRequestRef.current;
     const base = activityBaseRef.current;
     const clientId = activityClientIdRef.current;
-    if (base && clientId && activityLeaseActiveRef.current) {
+    if (base && clientId && activityLeaseActiveRef.current && !activityLeaseUnsupportedRef.current) {
       try {
         const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { method: "DELETE", timeoutMs: 2000 });
         if (!response.ok) throw new Error(`Activity release returned HTTP ${response.status}`);
@@ -1040,6 +1089,7 @@ function Home() {
         client_fps: null,
         client_rx_mbps: null,
       });
+      setPhoneStatsMissing(false);
       return;
     }
 
@@ -1049,12 +1099,18 @@ function Home() {
       if (disposed || inFlight) return;
       inFlight = true;
       const base = activityBaseRef.current || serverURL;
-      const [phoneStats, clientStats] = await Promise.all([
+      const [phoneResult, clientStats] = await Promise.all([
         fetchUrl(`${base}/stats`, { timeoutMs: 1500 })
-          .then((response) => response.ok ? response.json() : null)
+          .then((response) => response.ok
+            ? response.json().then((data) => ({ answered: true, data }))
+            : { answered: false, data: null })
           .catch(() => null),
         invoke("sender_stats").catch(() => null),
       ]);
+      const phoneStats = phoneResult?.data ?? null;
+      // A phone app without /stats sends five dashes otherwise, so show one
+      // short note instead. A network error leaves the old state alone.
+      if (phoneResult) setPhoneStatsMissing(!phoneResult.answered);
       if (!disposed) {
         setStats({
           mobile_cpu_percent: phoneStats?.mobile_cpu_percent ?? null,
@@ -1128,12 +1184,12 @@ function Home() {
                   setMode(e.target.value);
                 }}
                 id="connectionMode"
-                className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+                className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm text-slate-900 focus:ring-2 focus:ring-brand-500 outline-none transition-all"
               >
-                <option className="bg-white" value="usb">
+                <option className="bg-white text-slate-900" value="usb">
                   USB
                 </option>
-                <option className="" value="wifi">
+                <option className="bg-white text-slate-900" value="wifi">
                   WIFI
                 </option>
               </select>
@@ -1148,19 +1204,27 @@ function Home() {
                       onChange={(e) => {
                         handleDeviceSelect(e);
                       }}
-                      className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+                      className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm text-slate-900 focus:ring-2 focus:ring-brand-500 outline-none transition-all"
                     >
                       {devices.length > 0 ? (
                         <>
-                          <option value="">Select a device</option>
+                          <option className="bg-white text-slate-900" value="">
+                            Select a device
+                          </option>
                           {devices.map((device) => (
-                            <option key={device.id} value={device.id}>
+                            <option
+                              className="bg-white text-slate-900"
+                              key={device.id}
+                              value={device.id}
+                            >
                               {device.model}
                             </option>
                           ))}
                         </>
                       ) : (
-                        <option value="">No devices available</option>
+                        <option className="bg-white text-slate-900" value="">
+                          No devices available
+                        </option>
                       )}
                     </select>
                     <button
@@ -1391,10 +1455,10 @@ function Home() {
                       `${e.target.value}`,
                     )
                   }
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-300 outline-none focus:ring-1 focus:ring-brand-500"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-900 outline-none focus:ring-1 focus:ring-brand-500"
                 >
                   {resolutions.map((res) => (
-                    <option key={res} value={res}>
+                    <option className="bg-white text-slate-900" key={res} value={res}>
                       {res}
                     </option>
                   ))}
@@ -1416,14 +1480,14 @@ function Home() {
                         "focusMode",
                       );
                     }}
-                    className="bg-transparent text-[10px] text-brand-400 font-bold outline-none cursor-pointer"
+                    className="bg-transparent text-[10px] text-slate-900 font-bold outline-none cursor-pointer"
                   >
-                    <option value="0" className="bg-slate-900">
+                    <option value="0" className="bg-white text-slate-900">
                       AUTO
                     </option>
                     <option
                       value="1"
-                      className="bg-slate-900"
+                      className="bg-white text-slate-900"
                       disabled={!manualFocus}
                     >
                       MANUAL
@@ -1626,16 +1690,22 @@ function Home() {
               <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-800 pt-3 text-[11px]">
                 <div className="col-span-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Live stats</div>
                 <div className="space-y-1">
-                  <div className="font-semibold text-slate-300 flex justify-between">Phone <span className="flex" ><svg aria-label={stats.mobile_is_charging ? "Charging" : "Not charging"} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
+                  <div className="font-semibold text-slate-300 flex justify-between">Phone {!phoneStatsMissing && <span className="flex" ><svg aria-label={stats.mobile_is_charging ? "Charging" : "Not charging"} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
                     <rect x="1" y="2" width="22" height="12" rx="2" stroke="currentColor" strokeWidth="1.5" />
                     <rect x="3" y="4" width={`${Math.max(0, Math.min(100, Number(stats.mobile_battery_level_percent) || 0)) * 0.18}`} height="8" rx="1" fill={stats.mobile_is_charging ? "#34d399" : "currentColor"} />
                     <path d="M24.5 5.5v5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                     {stats.mobile_is_charging && <path d="m12 3.5-3 5h2.5l-.5 4 4-5.5h-2.7L14 3.5z" fill="#020617" />}
-                  </svg>{formatStat(stats.mobile_battery_level_percent, "%", 0)}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Battery temp</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Send</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
+                  </svg>{formatStat(stats.mobile_battery_level_percent, "%", 0)}</span>}</div>
+                  {phoneStatsMissing ? (
+                    <div className="text-slate-500">This phone app sends no stats</div>
+                  ) : (
+                    <>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">Battery temp</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
+                      <div className="flex justify-between gap-2"><span className="text-slate-400">Send</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
+                    </>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <div className="font-semibold text-slate-300">Client</div>

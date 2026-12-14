@@ -146,14 +146,44 @@ fn current_cpu_snapshot() -> Option<CpuSnapshot> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn current_cpu_snapshot() -> Option<CpuSnapshot> { None }
 
+/// Ranks a thermal zone by how likely it reports the CPU package.
+///
+/// The first zone is often `acpitz`, which shows the case, not the CPU, so
+/// the zone name matters more than the order in /sys/class/thermal.
+#[cfg(target_os = "linux")]
+fn thermal_zone_score(kind: &str) -> u8 {
+    let kind = kind.trim().to_ascii_lowercase();
+    if kind == "x86_pkg_temp" || kind == "coretemp" || kind == "cpu_thermal" {
+        3
+    } else if kind.contains("cpu") || kind.contains("pkg") || kind.contains("soc") {
+        2
+    } else if kind == "acpitz" || kind.starts_with("int3400") {
+        // Reported last: these are case and controller sensors.
+        0
+    } else {
+        1
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn client_temperature_c() -> Option<f32> {
     let zones = std::fs::read_dir("/sys/class/thermal").ok()?;
-    zones.filter_map(Result::ok).filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join("temp")).ok())
-        .filter_map(|raw| raw.trim().parse::<f32>().ok())
-        .map(|value| if value.abs() > 1000.0 { value / 1000.0 } else { value })
-        .find(|value| (0.0..=150.0).contains(value))
+    let mut readings: Vec<(u8, f32)> = zones
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
+        .filter_map(|entry| {
+            let raw = std::fs::read_to_string(entry.path().join("temp")).ok()?;
+            let value: f32 = raw.trim().parse().ok()?;
+            let value = if value.abs() > 1000.0 { value / 1000.0 } else { value };
+            if !(0.0..=150.0).contains(&value) {
+                return None;
+            }
+            let kind = std::fs::read_to_string(entry.path().join("type")).unwrap_or_default();
+            Some((thermal_zone_score(&kind), value))
+        })
+        .collect();
+    readings.sort_by(|a, b| b.0.cmp(&a.0));
+    readings.first().map(|(_, value)| *value)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -260,6 +290,39 @@ pub fn set_preview_enabled(enabled: bool) {
     refresh_preview_channel();
 }
 
+/// The preview is a small element in the window, so encoding the full frame
+/// only wasted CPU and memory. The virtual camera still gets full size.
+const PREVIEW_MAX_WIDTH: u32 = 640;
+
+/// Converts a BGR frame to RGB and shrinks it in one pass.
+///
+/// Sampling every n-th pixel is enough for a 640 px preview and much cheaper
+/// than converting the full frame and then resizing it.
+fn preview_rgb(bgr: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    if width <= PREVIEW_MAX_WIDTH {
+        let mut rgb = Vec::with_capacity(bgr.len());
+        for chunk in bgr.chunks_exact(3) {
+            rgb.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+        }
+        return (rgb, width, height);
+    }
+
+    let out_width = PREVIEW_MAX_WIDTH;
+    let out_height = ((height as u64 * PREVIEW_MAX_WIDTH as u64 / width as u64).max(1)) as u32;
+    let mut rgb = Vec::with_capacity((out_width * out_height * 3) as usize);
+    for y in 0..out_height {
+        let src_y = (y as u64 * height as u64 / out_height as u64) as u32;
+        for x in 0..out_width {
+            let src_x = (x as u64 * width as u64 / out_width as u64) as u32;
+            let index = ((src_y * width + src_x) * 3) as usize;
+            if let Some(pixel) = bgr.get(index..index + 3) {
+                rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            }
+        }
+    }
+    (rgb, out_width, out_height)
+}
+
 fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame> {
     let (tx, rx) = sync_channel::<UiFrame>(1);
 
@@ -275,12 +338,10 @@ fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame>
                 continue;
             }
 
-            let mut rgb_bytes = frame.bgr_data;
-            for chunk in rgb_bytes.chunks_exact_mut(3) {
-                chunk.swap(0, 2);
-            }
+            let (rgb_bytes, width, height) =
+                preview_rgb(&frame.bgr_data, frame.width, frame.height);
 
-            if let Some(img_buffer) = RgbImage::from_raw(frame.width, frame.height, rgb_bytes) {
+            if let Some(img_buffer) = RgbImage::from_raw(width, height, rgb_bytes) {
                 let mut jpeg_bytes = Cursor::new(Vec::new());
                 if img_buffer
                     .write_to(&mut jpeg_bytes, ImageFormat::Jpeg)
@@ -336,9 +397,21 @@ pub fn start_sender(
     PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
     HW_DECODE_FAILED_THIS_SESSION.store(false, Ordering::Relaxed);
 
-    let handle = thread::spawn(move || match source {
-        StreamSource::Mjpeg => run_mjpeg(on_frame, url),
-        StreamSource::Rtsp => run_rtsp(on_frame, url),
+    let handle = thread::spawn(move || {
+        // A panic inside the stream code would leave SENDER_RUNNING set, and
+        // the client would wait forever for a feed that no longer exists.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match source {
+            StreamSource::Mjpeg => run_mjpeg(on_frame, url),
+            StreamSource::Rtsp => run_rtsp(on_frame, url),
+        }));
+        if result.is_err() {
+            eprintln!("sender: stream thread stopped after an internal error");
+            set_sender_end_reason("Stream stopped after an internal error");
+            SENDER_RUNNING.store(false, Ordering::Release);
+            DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+            PREVIEW_FRAME_PENDING.store(0, Ordering::Relaxed);
+            PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
+        }
     });
     *SENDER_THREAD.lock().unwrap() = Some(handle);
     true
@@ -430,14 +503,20 @@ unsafe extern "C" fn get_hw_format(
 
 fn hwaccel_name(hwaccel_type: ffi::AVHWDeviceType) -> &'static str {
     match hwaccel_type {
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => "VAAPI",
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA => "NVIDIA NVDEC/CUDA",
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => "D3D11VA",
         _ => "hardware",
     }
 }
 
+/// Attaches a hardware decoder to a context that is not open yet.
+///
+/// The context must be configured before `decoder().video()` opens the codec:
+/// FFmpeg reads `hw_device_ctx` and `get_format` during `avcodec_open2`, so
+/// setting them afterwards has no effect.
 unsafe fn try_attach_hw(
-    decoder: &mut ff::decoder::Video,
+    context: &mut ff::codec::context::Context,
     decoder_codec: &ff::Codec,
     hwaccel_type: ffi::AVHWDeviceType,
 ) -> Result<(), String> {
@@ -490,10 +569,16 @@ unsafe fn try_attach_hw(
     }
 
     HW_PIX_FMT = fmt;
-    let ctx_ptr = decoder.as_mut_ptr();
+    let ctx_ptr = context.as_mut_ptr();
     (*ctx_ptr).hw_device_ctx = hw_device_ref;
     (*ctx_ptr).get_format = Some(get_hw_format);
     Ok(())
+}
+
+struct RtspOpenError {
+    message: String,
+    /// True when a retry cannot help, for example a stream without video.
+    fatal: bool,
 }
 
 fn open_rtsp_stream(
@@ -506,38 +591,61 @@ fn open_rtsp_stream(
         ff::decoder::Video,
         Option<ffi::AVHWDeviceType>,
     ),
-    ff::Error,
+    RtspOpenError,
 > {
     let mut opts = ff::Dictionary::new();
 
     opts.set("rtsp_transport", "tcp");
 
-    // FIX 3: 3-second socket timeout (in microseconds) so FFmpeg breaks out on drop
-    opts.set("stimeout", "2000000");
+    // FIX 3: 2-second socket timeout (in microseconds) so FFmpeg breaks out on
+    // drop. FFmpeg 7 removed `stimeout` in favour of `timeout`; passing the old
+    // name makes avformat_open_input fail with "Option not found" on Linux.
+    opts.set("timeout", "2000000");
 
-    let ictx = ff::format::input_with_dictionary(url, opts)?;
+    let ictx = ff::format::input_with_dictionary(url, opts).map_err(|error| RtspOpenError {
+        message: format!("could not open the phone stream: {error}"),
+        fatal: false,
+    })?;
 
     let video_stream = ictx
         .streams()
         .best(ff::media::Type::Video)
-        .expect("no video stream in RTSP source");
+        .ok_or_else(|| RtspOpenError {
+            message: "the phone stream has no video track".to_string(),
+            fatal: true,
+        })?;
     let video_stream_index = video_stream.index();
     let codec_params = video_stream.parameters();
 
-    let decoder_codec = ff::decoder::find(codec_params.id()).expect("no H.264 decoder available");
+    let decoder_codec = ff::decoder::find(codec_params.id()).ok_or_else(|| RtspOpenError {
+        message: "no decoder is available for the phone video format".to_string(),
+        fatal: true,
+    })?;
 
-    let context = ff::codec::context::Context::from_parameters(codec_params)?;
-    let mut decoder = context.decoder().video()?;
+    let mut context = ff::codec::context::Context::from_parameters(codec_params).map_err(|error| {
+        RtspOpenError {
+            message: format!("could not read the phone video parameters: {error}"),
+            fatal: true,
+        }
+    })?;
+
+    // Linux laptops usually expose VAAPI; NVIDIA uses CUDA. Windows keeps the
+    // D3D11 path. The decoder must be configured before it is opened below.
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+    ];
+    #[cfg(not(target_os = "linux"))]
+    let candidates = [
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+    ];
 
     let mut active_hwaccel = None;
     if *use_hw {
-        // Prefer NVIDIA's dedicated decoder where FFmpeg was built with nvcodec.
-        // Keep D3D11VA as a fallback for other GPUs and builds without NVDEC.
-        for hwaccel_type in [
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
-        ] {
-            match unsafe { try_attach_hw(&mut decoder, &decoder_codec, hwaccel_type) } {
+        for hwaccel_type in candidates {
+            match unsafe { try_attach_hw(&mut context, &decoder_codec, hwaccel_type) } {
                 Ok(()) => {
                     active_hwaccel = Some(hwaccel_type);
                     break;
@@ -551,16 +659,37 @@ fn open_rtsp_stream(
         }
     }
 
+    let decoder = context.decoder().video().map_err(|error| RtspOpenError {
+        message: format!("could not open the video decoder: {error}"),
+        fatal: true,
+    })?;
+
     Ok((ictx, video_stream_index, decoder, active_hwaccel))
 }
 
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
-    ff::init().expect("ffmpeg init failed");
+    if let Err(error) = ff::init() {
+        eprintln!("sender: FFmpeg init failed: {error}");
+        set_sender_end_reason(format!("FFmpeg init failed: {error}"));
+        SENDER_RUNNING.store(false, Ordering::Release);
+        DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+        return;
+    }
     let mut use_hw = HW_DECODE_ENABLED.load(Ordering::Relaxed)
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
-    let mut sws_ctx: Option<ff::software::scaling::Context> = None;
+    // The converter is tied to one input format and size, so it is rebuilt
+    // when the phone changes either of them mid-stream.
+    struct Scaler {
+        context: ff::software::scaling::Context,
+        format: ff::format::Pixel,
+        width: u32,
+        height: u32,
+    }
+    let mut sws_ctx: Option<Scaler> = None;
     let ui_tx = spawn_ui_encoder(on_frame);
+    // Set when the loop ends for a reason other than the user pressing Stop.
+    let mut final_reason: Option<String> = None;
 
     'reconnect: while SENDER_RUNNING.load(Ordering::Relaxed) {
         // The phone starts the RTSP listener asynchronously after an activity
@@ -574,8 +703,13 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             match open_rtsp_stream(&url, &mut use_hw) {
                 Ok(stream) => break stream,
                 Err(error) => {
-                    println!("sender: RTSP open failed; retrying: {error}");
-                    set_sender_end_reason(format!("RTSP connect pending: {error}"));
+                    if error.fatal {
+                        println!("sender: the phone stream cannot be used: {}", error.message);
+                        final_reason = Some(error.message);
+                        break 'reconnect;
+                    }
+                    println!("sender: RTSP open failed; retrying: {}", error.message);
+                    set_sender_end_reason(format!("RTSP connect pending: {}", error.message));
                     // Check the stop flag in short intervals so user-initiated
                     // shutdown stays responsive while retrying.
                     for _ in 0..10 {
@@ -619,6 +753,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     continue 'reconnect;
                 } else {
                     println!("sender: software decode failed too — not a hw issue, giving up");
+                    final_reason = Some(format!("video decode failed: {error}"));
                     break 'reconnect;
                 }
             }
@@ -653,27 +788,58 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
 
                 let (width, height) = (source_frame.width(), source_frame.height());
 
-                if sws_ctx.is_none() {
-                    sws_ctx = Some(
-                        ff::software::scaling::Context::get(
-                            source_frame.format(),
-                            width,
-                            height,
-                            ff::format::Pixel::BGR24,
-                            width,
-                            height,
-                            ff::software::scaling::Flags::BILINEAR,
-                        )
-                        .expect("failed to build sws scaling context"),
-                    );
+                let needs_scaler = match &sws_ctx {
+                    Some(scaler) => {
+                        scaler.format != source_frame.format()
+                            || scaler.width != width
+                            || scaler.height != height
+                    }
+                    None => true,
+                };
+
+                if needs_scaler {
+                    match ff::software::scaling::Context::get(
+                        source_frame.format(),
+                        width,
+                        height,
+                        ff::format::Pixel::BGR24,
+                        width,
+                        height,
+                        ff::software::scaling::Flags::BILINEAR,
+                    ) {
+                        Ok(context) => {
+                            if sws_ctx.is_some() {
+                                println!(
+                                    "sender: frame size changed to {width}x{height}; rebuilding the converter"
+                                );
+                            }
+                            sws_ctx = Some(Scaler {
+                                context,
+                                format: source_frame.format(),
+                                width,
+                                height,
+                            });
+                        }
+                        Err(error) => {
+                            println!("sender: could not set up frame conversion: {error}");
+                            final_reason =
+                                Some(format!("could not set up frame conversion: {error}"));
+                            break 'reconnect;
+                        }
+                    }
                 }
 
                 let mut bgr_frame = ff::util::frame::Video::empty();
-                sws_ctx
+                if let Err(error) = sws_ctx
                     .as_mut()
                     .unwrap()
+                    .context
                     .run(source_frame, &mut bgr_frame)
-                    .expect("sws_scale failed");
+                {
+                    println!("sender: frame conversion failed: {error}");
+                    final_reason = Some(format!("frame conversion failed: {error}"));
+                    break 'reconnect;
+                }
 
                 let bgr_bytes = bgr_frame.data(0).to_vec();
 
@@ -696,10 +862,12 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         }
     }
 
-    if SENDER_RUNNING.load(Ordering::Acquire) {
-        set_sender_end_reason("RTSP stream ended unexpectedly");
-    } else {
-        set_sender_end_reason("stop requested by client");
+    match final_reason {
+        Some(reason) => set_sender_end_reason(reason),
+        None if SENDER_RUNNING.load(Ordering::Acquire) => {
+            set_sender_end_reason("RTSP stream ended unexpectedly")
+        }
+        None => set_sender_end_reason("stop requested by client"),
     }
     SENDER_RUNNING.store(false, Ordering::Relaxed);
     DECODER_MODE.store(DECODER_NONE, Ordering::Release);

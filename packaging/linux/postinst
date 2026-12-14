@@ -1,0 +1,43 @@
+#!/bin/sh
+# Runs after the AWC .deb is unpacked. It prepares the virtual camera so the
+# user does not have to load a kernel module by hand.
+set -e
+
+DKMS_PACKAGE="v4l2loopback-awc"
+DKMS_VERSION="0.15.4"
+KERNEL="$(uname -r)"
+
+# Load the module now and on every boot.
+printf '%s\n' "# Loaded by AWC (Android Webcam Client)." "v4l2loopback" \
+    > /etc/modules-load.d/awc-v4l2loopback.conf
+
+printf '%s\n' "# Virtual camera device created by AWC." \
+    'options v4l2loopback exclusive_caps=1 card_label="AWC Virtual Cam"' \
+    > /etc/modprobe.d/awc-v4l2loopback.conf
+
+# A distribution v4l2loopback package is enough when its module file exists.
+# Otherwise build the bundled source with DKMS for the running kernel.
+build_module() {
+    command -v dkms >/dev/null 2>&1 || return 1
+    [ -d "/usr/src/$DKMS_PACKAGE-$DKMS_VERSION" ] || return 1
+    dkms add -m "$DKMS_PACKAGE" -v "$DKMS_VERSION" >/dev/null 2>&1 || true
+    dkms build -m "$DKMS_PACKAGE" -v "$DKMS_VERSION" -k "$KERNEL" >/dev/null 2>&1 || return 1
+    dkms install -m "$DKMS_PACKAGE" -v "$DKMS_VERSION" -k "$KERNEL" --force >/dev/null 2>&1 || return 1
+    return 0
+}
+
+if ! modinfo -n v4l2loopback >/dev/null 2>&1; then
+    if ! build_module; then
+        echo "AWC: the virtual camera module could not be built for kernel $KERNEL." >&2
+        echo "AWC: install the kernel headers, then run: sudo dkms autoinstall" >&2
+    fi
+fi
+
+depmod -a >/dev/null 2>&1 || true
+
+if ! modprobe v4l2loopback exclusive_caps=1 card_label="AWC Virtual Cam" >/dev/null 2>&1; then
+    echo "AWC: the virtual camera module is not loaded." >&2
+    echo "AWC: run: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"AWC Virtual Cam\"" >&2
+fi
+
+exit 0

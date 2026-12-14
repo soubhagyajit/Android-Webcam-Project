@@ -84,7 +84,17 @@ pub async fn init_cam(on: bool, height: u32, width: u32) {
         // on every resolution change.
         let handle = CAM_THREAD.lock().unwrap().take();
         if let Some(handle) = handle {
-            let _ = tauri::async_runtime::spawn_blocking(move || handle.join()).await;
+            let join = tauri::async_runtime::spawn_blocking(move || handle.join());
+            // A stuck device write must not hold this command, and the
+            // resolution change that waits for it, forever. A loop that is
+            // still busy exits by itself once the write returns, and a new
+            // loop retries a busy device, so nothing breaks.
+            if tokio::time::timeout(Duration::from_secs(2), join)
+                .await
+                .is_err()
+            {
+                eprintln!("The camera loop did not stop in time; it will exit on its own");
+            }
         }
     }
 }

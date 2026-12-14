@@ -36,6 +36,7 @@ pub fn run() {
             flip::set_flip,
             adb::adb_get_devices,
             adb::adb_connect_device,
+            adb::adb_forward_port,
             vc::init_cam,
             vc::cam_client_connected,
             vc::set_cam_active,

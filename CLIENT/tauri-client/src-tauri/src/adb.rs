@@ -89,6 +89,35 @@ pub async fn adb_connect_device(
     }
 }
 
+/// Forwards one more phone port over USB.
+///
+/// The RTSP port is read from the phone's `/features` response, so it is not
+/// known when the device is selected. Forwarding it here keeps the USB path
+/// working if AWA ever reports a port other than 8554.
+#[tauri::command]
+pub async fn adb_forward_port(
+    handle: AppHandle,
+    device_id: String,
+    port: u16,
+) -> Result<String, String> {
+    let adb = adb_binary(&handle);
+    let spec = format!("tcp:{port}");
+    let output = Command::new(&adb)
+        .args(["-s", &device_id, "forward", &spec, &spec])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run adb forward for port {port}: {e}"))?;
+    if output.status.success() {
+        Ok(format!("USB port {port} is ready"))
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "Could not forward USB port {port}: {}",
+            stderr.trim()
+        ))
+    }
+}
+
 pub async fn adb_disconnect_device(
     handle: &AppHandle,
     device_id: &str,

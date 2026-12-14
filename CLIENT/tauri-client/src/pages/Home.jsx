@@ -15,6 +15,7 @@ function Home() {
   // connection settings
   const [mode, setMode] = useState("usb");
   const [phoneIP, setPhoneIP] = useState("127.0.0.1");
+  const [usbDeviceId, setUsbDeviceId] = useState("");
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [flipH, setFlipH] = useState(false);
   const [flipV, setFlipV] = useState(false);
@@ -549,6 +550,7 @@ function Home() {
       deviceId: device.id,
       deviceModel: device.model,
     });
+    setUsbDeviceId(device.id);
     showToast(res, false);
     setDevicesLoading(false);
   };
@@ -690,6 +692,15 @@ function Home() {
         const selectedRtspPort = features.rtsp_port || Number(rtspPort) || 8554;
         setStreamProtocol("rtsp");
         setRtspPort(String(selectedRtspPort));
+        if (mode === "usb" && usbDeviceId) {
+          // Forward exactly the port the phone reports, not only 8554.
+          await invoke("adb_forward_port", {
+            deviceId: usbDeviceId,
+            port: selectedRtspPort,
+          }).catch((error) => {
+            console.warn(`Could not forward RTSP port ${selectedRtspPort} over USB:`, error);
+          });
+        }
         targetUrl = `rtsp://${phoneIP}:${selectedRtspPort}/awa`;
       }
 

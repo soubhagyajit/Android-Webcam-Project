@@ -336,9 +336,21 @@ pub fn start_sender(
     PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
     HW_DECODE_FAILED_THIS_SESSION.store(false, Ordering::Relaxed);
 
-    let handle = thread::spawn(move || match source {
-        StreamSource::Mjpeg => run_mjpeg(on_frame, url),
-        StreamSource::Rtsp => run_rtsp(on_frame, url),
+    let handle = thread::spawn(move || {
+        // A panic inside the stream code would leave SENDER_RUNNING set, and
+        // the client would wait forever for a feed that no longer exists.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match source {
+            StreamSource::Mjpeg => run_mjpeg(on_frame, url),
+            StreamSource::Rtsp => run_rtsp(on_frame, url),
+        }));
+        if result.is_err() {
+            eprintln!("sender: stream thread stopped after an internal error");
+            set_sender_end_reason("Stream stopped after an internal error");
+            SENDER_RUNNING.store(false, Ordering::Release);
+            DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+            PREVIEW_FRAME_PENDING.store(0, Ordering::Relaxed);
+            PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
+        }
     });
     *SENDER_THREAD.lock().unwrap() = Some(handle);
     true
@@ -496,6 +508,12 @@ unsafe fn try_attach_hw(
     Ok(())
 }
 
+struct RtspOpenError {
+    message: String,
+    /// True when a retry cannot help, for example a stream without video.
+    fatal: bool,
+}
+
 fn open_rtsp_stream(
     url: &str,
     use_hw: &mut bool,
@@ -506,7 +524,7 @@ fn open_rtsp_stream(
         ff::decoder::Video,
         Option<ffi::AVHWDeviceType>,
     ),
-    ff::Error,
+    RtspOpenError,
 > {
     let mut opts = ff::Dictionary::new();
 
@@ -517,19 +535,36 @@ fn open_rtsp_stream(
     // name makes avformat_open_input fail with "Option not found" on Linux.
     opts.set("timeout", "2000000");
 
-    let ictx = ff::format::input_with_dictionary(url, opts)?;
+    let ictx = ff::format::input_with_dictionary(url, opts).map_err(|error| RtspOpenError {
+        message: format!("could not open the phone stream: {error}"),
+        fatal: false,
+    })?;
 
     let video_stream = ictx
         .streams()
         .best(ff::media::Type::Video)
-        .expect("no video stream in RTSP source");
+        .ok_or_else(|| RtspOpenError {
+            message: "the phone stream has no video track".to_string(),
+            fatal: true,
+        })?;
     let video_stream_index = video_stream.index();
     let codec_params = video_stream.parameters();
 
-    let decoder_codec = ff::decoder::find(codec_params.id()).expect("no H.264 decoder available");
+    let decoder_codec = ff::decoder::find(codec_params.id()).ok_or_else(|| RtspOpenError {
+        message: "no decoder is available for the phone video format".to_string(),
+        fatal: true,
+    })?;
 
-    let context = ff::codec::context::Context::from_parameters(codec_params)?;
-    let mut decoder = context.decoder().video()?;
+    let context = ff::codec::context::Context::from_parameters(codec_params).map_err(|error| {
+        RtspOpenError {
+            message: format!("could not read the phone video parameters: {error}"),
+            fatal: true,
+        }
+    })?;
+    let mut decoder = context.decoder().video().map_err(|error| RtspOpenError {
+        message: format!("could not open the video decoder: {error}"),
+        fatal: true,
+    })?;
 
     let mut active_hwaccel = None;
     if *use_hw {
@@ -557,12 +592,20 @@ fn open_rtsp_stream(
 }
 
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
-    ff::init().expect("ffmpeg init failed");
+    if let Err(error) = ff::init() {
+        eprintln!("sender: FFmpeg init failed: {error}");
+        set_sender_end_reason(format!("FFmpeg init failed: {error}"));
+        SENDER_RUNNING.store(false, Ordering::Release);
+        DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+        return;
+    }
     let mut use_hw = HW_DECODE_ENABLED.load(Ordering::Relaxed)
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
     let mut sws_ctx: Option<ff::software::scaling::Context> = None;
     let ui_tx = spawn_ui_encoder(on_frame);
+    // Set when the loop ends for a reason other than the user pressing Stop.
+    let mut final_reason: Option<String> = None;
 
     'reconnect: while SENDER_RUNNING.load(Ordering::Relaxed) {
         // The phone starts the RTSP listener asynchronously after an activity
@@ -576,8 +619,13 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             match open_rtsp_stream(&url, &mut use_hw) {
                 Ok(stream) => break stream,
                 Err(error) => {
-                    println!("sender: RTSP open failed; retrying: {error}");
-                    set_sender_end_reason(format!("RTSP connect pending: {error}"));
+                    if error.fatal {
+                        println!("sender: the phone stream cannot be used: {}", error.message);
+                        final_reason = Some(error.message);
+                        break 'reconnect;
+                    }
+                    println!("sender: RTSP open failed; retrying: {}", error.message);
+                    set_sender_end_reason(format!("RTSP connect pending: {}", error.message));
                     // Check the stop flag in short intervals so user-initiated
                     // shutdown stays responsive while retrying.
                     for _ in 0..10 {
@@ -621,6 +669,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     continue 'reconnect;
                 } else {
                     println!("sender: software decode failed too — not a hw issue, giving up");
+                    final_reason = Some(format!("video decode failed: {error}"));
                     break 'reconnect;
                 }
             }
@@ -656,26 +705,35 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 let (width, height) = (source_frame.width(), source_frame.height());
 
                 if sws_ctx.is_none() {
-                    sws_ctx = Some(
-                        ff::software::scaling::Context::get(
-                            source_frame.format(),
-                            width,
-                            height,
-                            ff::format::Pixel::BGR24,
-                            width,
-                            height,
-                            ff::software::scaling::Flags::BILINEAR,
-                        )
-                        .expect("failed to build sws scaling context"),
-                    );
+                    match ff::software::scaling::Context::get(
+                        source_frame.format(),
+                        width,
+                        height,
+                        ff::format::Pixel::BGR24,
+                        width,
+                        height,
+                        ff::software::scaling::Flags::BILINEAR,
+                    ) {
+                        Ok(context) => sws_ctx = Some(context),
+                        Err(error) => {
+                            println!("sender: could not set up frame conversion: {error}");
+                            final_reason =
+                                Some(format!("could not set up frame conversion: {error}"));
+                            break 'reconnect;
+                        }
+                    }
                 }
 
                 let mut bgr_frame = ff::util::frame::Video::empty();
-                sws_ctx
+                if let Err(error) = sws_ctx
                     .as_mut()
                     .unwrap()
                     .run(source_frame, &mut bgr_frame)
-                    .expect("sws_scale failed");
+                {
+                    println!("sender: frame conversion failed: {error}");
+                    final_reason = Some(format!("frame conversion failed: {error}"));
+                    break 'reconnect;
+                }
 
                 let bgr_bytes = bgr_frame.data(0).to_vec();
 
@@ -698,10 +756,12 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         }
     }
 
-    if SENDER_RUNNING.load(Ordering::Acquire) {
-        set_sender_end_reason("RTSP stream ended unexpectedly");
-    } else {
-        set_sender_end_reason("stop requested by client");
+    match final_reason {
+        Some(reason) => set_sender_end_reason(reason),
+        None if SENDER_RUNNING.load(Ordering::Acquire) => {
+            set_sender_end_reason("RTSP stream ended unexpectedly")
+        }
+        None => set_sender_end_reason("stop requested by client"),
     }
     SENDER_RUNNING.store(false, Ordering::Relaxed);
     DECODER_MODE.store(DECODER_NONE, Ordering::Release);
